@@ -88,7 +88,7 @@ jobs:
         run: ./scripts/bundle-macos.sh --target ${{ matrix.target }}
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wavr-macos-${{ matrix.arch }}
           path: |
@@ -129,7 +129,7 @@ jobs:
           tar -C dist -czf "dist/wavr-v${VERSION}-linux-x86_64.tar.gz" "wavr-v${VERSION}-linux-x86_64"
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wavr-linux-x86_64
           path: dist/wavr-v*.tar.gz
@@ -161,7 +161,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/wavr-v$version-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wavr-windows-x86_64
           path: dist/wavr-v*.zip
