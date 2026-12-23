@@ -19,6 +19,17 @@
 
 **Wavr** (`watcher + reviewer`) is a fast, native desktop GUI built with Rust and [`iced`](https://iced.rs) for monitoring GitHub repositories, triaging incoming Pull Requests, reading syntax-highlighted descriptions and unified file diffs, and approving or merging without leaving the app.
 
+## Preview
+
+### PR Explorer, Inline File Diffs & PR Actions *(Midnight Dark)*
+![Wavr PR Explorer and Inline Diff Viewer](assets/screenshots/pr-diff-dark.png)
+
+### Need Review Queue & Fuzzy Repo Watch *(GitHub Light)*
+![Wavr Need Review Queue with Fuzzy Repo Search](assets/screenshots/need-review-light.png)
+
+### Live Themes & Configuration *(Tokyo Night)*
+![Wavr Themes and Config](assets/screenshots/themes-config.png)
+
 ## Features
 
 - **Need Review Queue & macOS Alerts** — Watch repositories (fuzzy-searchable from your accessible GitHub repos or pasted by `owner/repo` / URL) and receive native macOS Notification Center alerts when teammates open new PRs. Your own PRs are automatically excluded.
@@ -83,17 +94,6 @@ Wavr resolves GitHub tokens automatically per server in this order:
 | `1` / `2` / `3` | Switch Overview / Checks / Files tabs |
 | `e` | Toggle Split / Expanded PR view |
 | `Esc` | Cancel confirmation / close panel or PR |
-
-## Creating a Release
-
-Tagging a version automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies tests, builds macOS (`arm64` & `x86_64` `.dmg` + `.zip`), Linux (`x86_64` `.tar.gz`), and Windows (`x86_64` `.zip`) artifacts, generates `SHA256SUMS.txt`, and publishes a GitHub Release:
-
-```bash
-# 1. Bump `version` in Cargo.toml and update CHANGELOG.md
-# 2. Commit, tag matching Cargo.toml version, and push
-git tag v0.1.0
-git push origin main --tags
-```
 
 ## License
 

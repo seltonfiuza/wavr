@@ -3,11 +3,16 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use iced::keyboard::{self, Key, key::Named};
+use iced::task::Handle;
 use iced::widget::operation::{self, RelativeOffset};
 use iced::widget::{Id, column, container, markdown, row, rule};
 use iced::{Element, Event, Length, Subscription, Task, Theme, event, time};
 
-use crate::config::{AppConfig, PollInterval, Session, ThemePreset, config_dir_path};
+use crate::agent::{self, AgentStreamEvent, ModelChoice, ModelOverride};
+use crate::config::{
+    AgentConfig, AppConfig, DEFAULT_AGENT_PROMPT, PollInterval, Session, ThemePreset,
+    config_dir_path,
+};
 use crate::domain::diff::{DiffLine, parse_unified_patch};
 use crate::domain::filter::{
     PrScope, StateFilter, build_search_query, filter_prs, fuzzy_filter_repo_ids, group_by_repo,
@@ -41,6 +46,10 @@ pub fn username_input_id() -> Id {
     Id::new("username_input")
 }
 
+pub fn agent_thread_scroll_id(thread_id: u64) -> Id {
+    Id::from(format!("agent_thread_scroll_{thread_id}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadStatus {
     Idle,
@@ -52,6 +61,109 @@ pub enum LoadStatus {
 pub enum SidebarSection {
     Repositories,
     NeedReview,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentRunStatus {
+    Running,
+    Completed,
+    Failed(String),
+    Stopped,
+}
+
+pub struct AgentTurn {
+    pub user_prompt: String,
+    #[cfg(test)]
+    pub command_preview: String,
+    pub model_used: Option<String>,
+    pub stdout: String,
+    pub stdout_md: Vec<markdown::Item>,
+    pub stderr: String,
+    pub show_stderr: bool,
+    pub status: AgentRunStatus,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+pub struct AgentThread {
+    pub id: u64,
+    pub agent: AgentConfig,
+    pub pr: Option<PullRequestSummary>,
+    pub model_override: ModelOverride,
+    pub turns: Vec<AgentTurn>,
+    pub followup_input: String,
+    pub active_stream_id: Option<u64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl AgentThread {
+    pub fn is_running(&self) -> bool {
+        self.turns
+            .last()
+            .is_some_and(|t| matches!(t.status, AgentRunStatus::Running))
+    }
+
+    pub fn status(&self) -> &AgentRunStatus {
+        self.turns
+            .last()
+            .map(|t| &t.status)
+            .unwrap_or(&AgentRunStatus::Completed)
+    }
+
+    pub fn pr_key(&self) -> Option<&PrKey> {
+        self.pr.as_ref().map(|p| &p.key)
+    }
+
+    pub fn pr_title(&self) -> Option<&str> {
+        self.pr.as_ref().map(|p| p.title.as_str())
+    }
+
+    pub fn has_stderr(&self) -> bool {
+        self.turns.iter().any(|t| !t.stderr.trim().is_empty())
+    }
+
+    pub fn any_stderr_visible(&self) -> bool {
+        self.turns
+            .iter()
+            .any(|t| t.show_stderr && !t.stderr.trim().is_empty())
+    }
+
+    pub fn copyable_output(&self) -> String {
+        let non_empty: Vec<&AgentTurn> = self
+            .turns
+            .iter()
+            .filter(|t| !t.stdout.trim().is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return self
+                .turns
+                .iter()
+                .filter(|t| !t.stderr.trim().is_empty())
+                .map(|t| t.stderr.trim())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
+        if non_empty.len() == 1 {
+            return non_empty[0].stdout.trim().to_string();
+        }
+        non_empty
+            .into_iter()
+            .enumerate()
+            .map(|(idx, turn)| {
+                if idx == 0 {
+                    turn.stdout.trim().to_string()
+                } else {
+                    format!(
+                        "### Follow-up: {}\n\n{}",
+                        turn.user_prompt.trim(),
+                        turn.stdout.trim()
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +177,7 @@ pub enum DetailTab {
 pub enum PendingPrConfirm {
     Merge,
     Close,
+    SendToAgent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +223,8 @@ pub struct OpenedPrState {
     pub action_in_flight: Option<PrAction>,
     pub pending_confirm: Option<PendingPrConfirm>,
     pub merge_method: MergeMethod,
+    pub selected_agent_id: Option<String>,
+    pub model_override: ModelOverride,
     pub action_error: Option<String>,
     pub body_md: Vec<markdown::Item>,
     pub comment_md: Vec<Vec<markdown::Item>>,
@@ -131,6 +246,8 @@ impl OpenedPrState {
             action_in_flight: None,
             pending_confirm: None,
             merge_method: MergeMethod::default(),
+            selected_agent_id: None,
+            model_override: ModelOverride::default(),
             action_error: None,
             body_md: Vec::new(),
             comment_md: Vec::new(),
@@ -138,14 +255,7 @@ impl OpenedPrState {
         }
     }
 
-    fn from_detail(
-        mut detail: PullRequestDetail,
-        active_tab: DetailTab,
-        expanded: bool,
-        files_filter: String,
-        mut expanded_files: HashSet<String>,
-        merge_method: MergeMethod,
-    ) -> Self {
+    fn apply_detail(&mut self, mut detail: PullRequestDetail) {
         detail.checks.sort_by(|a, b| {
             a.sort_priority()
                 .cmp(&b.sort_priority())
@@ -164,8 +274,8 @@ impl OpenedPrState {
             .collect();
 
         // Auto-expand when there's just 1 changed file so its diff is visible immediately
-        if expanded_files.is_empty() && detail.files.len() == 1 {
-            expanded_files.insert(detail.files[0].path.clone());
+        if self.expanded_files.is_empty() && detail.files.len() == 1 {
+            self.expanded_files.insert(detail.files[0].path.clone());
         }
 
         let body_md = parse_markdown(&detail.body);
@@ -180,24 +290,17 @@ impl OpenedPrState {
             .map(|r| parse_markdown(&r.body))
             .collect();
 
-        Self {
-            key: detail.summary.key.clone(),
-            active_tab,
-            expanded,
-            loading: false,
-            error: None,
-            detail: Some(detail),
-            files_filter,
-            expanded_files,
-            file_diffs,
-            action_in_flight: None,
-            pending_confirm: None,
-            merge_method,
-            action_error: None,
-            body_md,
-            comment_md,
-            review_md,
-        }
+        self.key = detail.summary.key.clone();
+        self.loading = false;
+        self.error = None;
+        self.detail = Some(detail);
+        self.file_diffs = file_diffs;
+        self.action_in_flight = None;
+        self.pending_confirm = None;
+        self.action_error = None;
+        self.body_md = body_md;
+        self.comment_md = comment_md;
+        self.review_md = review_md;
     }
 }
 
@@ -235,6 +338,26 @@ pub struct App {
     pub default_merge_method: MergeMethod,
     pub watch_poll_interval: PollInterval,
 
+    // Agents (in-app workspace & registration)
+    pub agents: Vec<AgentConfig>,
+    pub default_agent_id: Option<String>,
+    pub agent_prompt_template: String,
+    pub agent_name_input: String,
+    pub agent_command_input: String,
+    pub agent_workdir_input: String,
+    pub agent_model_input: String,
+    pub agent_error: Option<String>,
+    pub show_new_agent_composer: bool,
+    pub agent_composer_prompt: String,
+    pub agent_composer_agent_id: Option<String>,
+    pub agent_composer_model: ModelOverride,
+    pub agent_threads: Vec<AgentThread>,
+    pub active_agent_thread_id: Option<u64>,
+    pub agent_render_markdown: bool,
+    pub next_agent_thread_id: u64,
+    pub next_agent_stream_id: u64,
+    pub active_agent_handles: HashMap<u64, Handle>,
+
     // Auth
     pub auth: Option<ResolvedAuth>,
     pub viewer_login: Option<String>,
@@ -262,6 +385,12 @@ pub struct App {
     pub selected_repo: Option<RepoId>,
     pub highlighted_pr: Option<PrKey>,
 
+    // Starred / Pinned Repositories (sidebar)
+    pub starred_repos: Vec<RepoId>,
+    pub show_star_repo_input: bool,
+    pub star_repo_input: String,
+    pub star_repo_error: Option<String>,
+
     // Need Review / Watched Repos
     pub accessible_repos: Vec<RepoId>,
     pub accessible_repos_loading: bool,
@@ -288,6 +417,8 @@ pub struct App {
     pub status: LoadStatus,
     pub rate_limit: Option<RateLimitInfo>,
     pub notice_banner: Option<Notice>,
+    pub copied_key: Option<String>,
+    pub copied_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +449,65 @@ pub enum Message {
     SetSidebarVisible(bool),
     OpenConfigFolder,
     ResetPreferences,
+
+    // Agents (in-app workspace & registration)
+    AgentNameInputChanged(String),
+    AgentCommandInputChanged(String),
+    AgentWorkdirInputChanged(String),
+    AgentModelInputChanged(String),
+    AgentPromptTemplateChanged(String),
+    AddAgent,
+    AddPresetAgent {
+        name: String,
+        command: String,
+    },
+    SetDefaultAgent(String),
+    RemoveAgent(String),
+    SendPrToAgentClicked(PrKey),
+    SelectedPrAgentChanged(AgentConfig),
+    SelectedPrModelChoiceChanged(ModelChoice),
+    SelectedPrCustomModelChanged(String),
+    ConfirmSendToAgent(PrKey),
+    ToggleNewAgentComposer,
+    AgentComposerPromptChanged(String),
+    AgentComposerAgentSelected(AgentConfig),
+    AgentComposerModelChoiceChanged(ModelChoice),
+    AgentComposerCustomModelChanged(String),
+    RunAgentComposer,
+    ThreadModelChoiceChanged {
+        thread_id: u64,
+        choice: ModelChoice,
+    },
+    ThreadCustomModelChanged {
+        thread_id: u64,
+        value: String,
+    },
+    AgentFollowupInputChanged {
+        thread_id: u64,
+        value: String,
+    },
+    SendAgentFollowup(u64),
+    RetryAgentTurn {
+        thread_id: u64,
+        turn_idx: usize,
+    },
+    ToggleAgentStderr(u64),
+    ToggleAgentTurnStderr {
+        thread_id: u64,
+        turn_idx: usize,
+    },
+    StopAgentThread(u64),
+    SelectAgentThread(u64),
+    RemoveAgentThread(u64),
+    ClearAgentThreads,
+    ToggleAgentRenderMarkdown(bool),
+    OpenAgentPr(PrKey),
+    AgentStreamUpdate {
+        thread_id: u64,
+        turn_idx: usize,
+        stream_id: u64,
+        event: AgentStreamEvent,
+    },
 
     // Auth
     AuthResolved {
@@ -351,6 +541,13 @@ pub enum Message {
     RepoSearchChanged(String),
     RepoSelected(Option<RepoId>),
     ClearFilters,
+
+    // Starred Repositories
+    ToggleStarRepoInput,
+    StarRepoInputChanged(String),
+    AddStarredRepo,
+    QuickStarRepo(RepoId),
+    RemoveStarredRepo(RepoId),
 
     // User PR Fetching
     FetchPrs,
@@ -410,9 +607,10 @@ pub enum Message {
     MarkdownLinkClicked(markdown::Uri),
     OpenExternalUrl(String),
     CopyText {
-        label: String,
+        key: String,
         value: String,
     },
+    ClearCopiedFeedback(u64),
     DismissNotice,
     KeyCommand(KeyCommand),
 }
@@ -460,12 +658,23 @@ impl App {
 
         let active_session_id = restored_session.map(|s| s.id);
         let watched_repos = config.watched_repos_for_server(&active_server);
+        let starred_repos = config.starred_repos_for_server(&active_server);
         let notify_on_new_pr = config.notify_on_new_pr;
         let watch_exclude_drafts = config.watch_exclude_drafts;
         let theme_preset = config.theme;
         let default_merge_method = config.default_merge_method;
         let watch_poll_interval = PollInterval::from_seconds(config.watch_poll_seconds);
         let sidebar_visible = config.sidebar_visible;
+        let agents = config.agents.clone();
+        let default_agent_id = config.default_agent_id.clone();
+        let agent_composer_agent_id = default_agent_id
+            .clone()
+            .or_else(|| agents.first().map(|a| a.id.clone()));
+        let agent_prompt_template = if config.agent_prompt_template.trim().is_empty() {
+            DEFAULT_AGENT_PROMPT.to_string()
+        } else {
+            config.agent_prompt_template.clone()
+        };
         let session_server = active_server.clone();
 
         ui::theme::set_active_theme(theme_preset);
@@ -493,6 +702,24 @@ impl App {
             theme_preset,
             default_merge_method,
             watch_poll_interval,
+            agents,
+            default_agent_id,
+            agent_prompt_template,
+            agent_name_input: String::new(),
+            agent_command_input: String::new(),
+            agent_workdir_input: String::new(),
+            agent_model_input: String::new(),
+            agent_error: None,
+            show_new_agent_composer: false,
+            agent_composer_prompt: String::new(),
+            agent_composer_agent_id,
+            agent_composer_model: ModelOverride::default(),
+            agent_threads: Vec::new(),
+            active_agent_thread_id: None,
+            agent_render_markdown: true,
+            next_agent_thread_id: 1,
+            next_agent_stream_id: 1,
+            active_agent_handles: HashMap::new(),
             auth: None,
             viewer_login: None,
             auth_resolving: true,
@@ -511,6 +738,10 @@ impl App {
             end_cursor: None,
             selected_repo: None,
             highlighted_pr: None,
+            starred_repos,
+            show_star_repo_input: false,
+            star_repo_input: String::new(),
+            star_repo_error: None,
             accessible_repos: Vec::new(),
             accessible_repos_loading: false,
             watched_repos,
@@ -533,6 +764,8 @@ impl App {
             status: LoadStatus::Idle,
             rate_limit: None,
             notice_banner: None,
+            copied_key: None,
+            copied_seq: 0,
         };
 
         app.sync_active_session_id();
@@ -583,6 +816,56 @@ impl App {
     pub fn fuzzy_watch_suggestions(&self, limit: usize) -> Vec<RepoId> {
         let candidates = self.watch_repo_candidates();
         fuzzy_filter_repo_ids(&candidates, &self.watch_repo_input, limit)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn is_repo_starred(&self, repo: &RepoId) -> bool {
+        self.starred_repos
+            .iter()
+            .any(|r| r.as_str().eq_ignore_ascii_case(repo.as_str()))
+    }
+
+    pub fn pr_count_for_repo(&self, repo: &RepoId) -> usize {
+        self.all_prs
+            .iter()
+            .filter(|pr| pr.repo.as_str().eq_ignore_ascii_case(repo.as_str()))
+            .count()
+    }
+
+    pub fn star_repo_candidates(&self) -> Vec<RepoId> {
+        let mut seen: HashSet<String> = self
+            .starred_repos
+            .iter()
+            .map(|r| r.as_str().to_lowercase())
+            .collect();
+        let mut candidates = Vec::new();
+
+        for summary in &self.repos {
+            let lower = summary.repo.as_str().to_lowercase();
+            if seen.insert(lower) {
+                candidates.push(summary.repo.clone());
+            }
+        }
+        for repo in &self.accessible_repos {
+            let lower = repo.as_str().to_lowercase();
+            if seen.insert(lower) {
+                candidates.push(repo.clone());
+            }
+        }
+        for repo in &self.watched_repos {
+            let lower = repo.as_str().to_lowercase();
+            if seen.insert(lower) {
+                candidates.push(repo.clone());
+            }
+        }
+        candidates
+    }
+
+    pub fn fuzzy_star_suggestions(&self, limit: usize) -> Vec<RepoId> {
+        let candidates = self.star_repo_candidates();
+        fuzzy_filter_repo_ids(&candidates, &self.star_repo_input, limit)
             .into_iter()
             .cloned()
             .collect()
@@ -639,6 +922,7 @@ impl App {
         };
 
         match &self.opened_pr {
+            _ if self.active_section == SidebarSection::Agent => format!("{prefix} — Agent"),
             Some(opened) => format!("{prefix} — {}", opened.key),
             None if self.active_section == SidebarSection::NeedReview => {
                 format!("{prefix} — Need Review")
@@ -943,6 +1227,378 @@ impl App {
                 Task::none()
             }
 
+            // === Agents (in-app workspace & registration) ===
+            Message::AgentNameInputChanged(val) => {
+                self.agent_name_input = val;
+                self.agent_error = None;
+                Task::none()
+            }
+            Message::AgentCommandInputChanged(val) => {
+                self.agent_command_input = val;
+                self.agent_error = None;
+                Task::none()
+            }
+            Message::AgentWorkdirInputChanged(val) => {
+                self.agent_workdir_input = val;
+                self.agent_error = None;
+                Task::none()
+            }
+            Message::AgentModelInputChanged(val) => {
+                self.agent_model_input = val;
+                self.agent_error = None;
+                Task::none()
+            }
+            Message::AgentPromptTemplateChanged(val) => {
+                self.agent_prompt_template = val;
+                self.persist_config();
+                Task::none()
+            }
+            Message::AddAgent => {
+                match AgentConfig::new(
+                    &self.agent_name_input,
+                    &self.agent_command_input,
+                    &self.agent_workdir_input,
+                    &self.agent_model_input,
+                ) {
+                    Ok(agent_cfg) => {
+                        let name = agent_cfg.name.clone();
+                        self.upsert_agent(agent_cfg);
+                        self.agent_name_input.clear();
+                        self.agent_command_input.clear();
+                        self.agent_workdir_input.clear();
+                        self.agent_model_input.clear();
+                        self.agent_error = None;
+                        self.persist_config();
+                        self.set_notice(NoticeKind::Success, format!("Registered agent: {name}"));
+                    }
+                    Err(err) => {
+                        self.agent_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::AddPresetAgent { name, command } => {
+                if let Ok(agent_cfg) = AgentConfig::new(&name, &command, "", "") {
+                    self.upsert_agent(agent_cfg);
+                    self.agent_error = None;
+                    self.persist_config();
+                    self.set_notice(NoticeKind::Success, format!("Added agent: {name}"));
+                }
+                Task::none()
+            }
+            Message::SetDefaultAgent(id) => {
+                if self.agents.iter().any(|a| a.id == id) {
+                    self.default_agent_id = Some(id.clone());
+                    self.agent_composer_agent_id = Some(id);
+                    self.persist_config();
+                }
+                Task::none()
+            }
+            Message::RemoveAgent(id) => {
+                self.agents.retain(|a| a.id != id);
+                if self.default_agent_id.as_deref() == Some(id.as_str()) {
+                    self.default_agent_id = self.agents.first().map(|a| a.id.clone());
+                }
+                if self.agent_composer_agent_id.as_deref() == Some(id.as_str()) {
+                    self.agent_composer_agent_id = self.default_agent_id.clone();
+                }
+                if let Some(opened) = &mut self.opened_pr
+                    && opened.selected_agent_id.as_deref() == Some(id.as_str())
+                {
+                    opened.selected_agent_id = self.default_agent_id.clone();
+                }
+                self.persist_config();
+                Task::none()
+            }
+            Message::SendPrToAgentClicked(pr_key) => {
+                if self.agents.is_empty() {
+                    if let Some(pr) = self.pr_summary_for_key(&pr_key) {
+                        self.agent_composer_prompt =
+                            agent::render_review_prompt(&self.agent_prompt_template, &pr);
+                    }
+                    self.show_new_agent_composer = true;
+                    self.active_section = SidebarSection::Agent;
+                    self.set_notice(
+                        NoticeKind::Info,
+                        "Add an agent below (e.g. Claude Code, Agy, OMP, Cursor, Pi) to run your PR review right here.",
+                    );
+                    return Task::none();
+                }
+                if let Some(opened) = &mut self.opened_pr
+                    && opened.key == pr_key
+                {
+                    if opened.selected_agent_id.is_none()
+                        || !self
+                            .agents
+                            .iter()
+                            .any(|a| Some(a.id.as_str()) == opened.selected_agent_id.as_deref())
+                    {
+                        opened.selected_agent_id = self
+                            .default_agent_id
+                            .clone()
+                            .or_else(|| self.agents.first().map(|a| a.id.clone()));
+                    }
+                    opened.pending_confirm = Some(PendingPrConfirm::SendToAgent);
+                    opened.action_error = None;
+                }
+                Task::none()
+            }
+            Message::SelectedPrAgentChanged(agent_cfg) => {
+                if let Some(opened) = &mut self.opened_pr {
+                    opened.selected_agent_id = Some(agent_cfg.id);
+                    opened.model_override = ModelOverride::default();
+                }
+                Task::none()
+            }
+            Message::SelectedPrModelChoiceChanged(choice) => {
+                if let Some(opened) = &mut self.opened_pr {
+                    opened.model_override.choice = choice;
+                }
+                Task::none()
+            }
+            Message::SelectedPrCustomModelChanged(val) => {
+                if let Some(opened) = &mut self.opened_pr {
+                    opened.model_override.choice = ModelChoice::Custom;
+                    opened.model_override.custom_input = val;
+                }
+                Task::none()
+            }
+            Message::ConfirmSendToAgent(pr_key) => {
+                let (chosen, model_override) = self
+                    .opened_pr
+                    .as_ref()
+                    .filter(|o| o.key == pr_key)
+                    .map(|o| {
+                        let agent_cfg = o
+                            .selected_agent_id
+                            .as_deref()
+                            .and_then(|id| self.agents.iter().find(|a| a.id == id))
+                            .or_else(|| self.default_agent())
+                            .cloned();
+                        (agent_cfg, o.model_override.clone())
+                    })
+                    .unwrap_or_else(|| (self.default_agent().cloned(), ModelOverride::default()));
+                if let Some(opened) = &mut self.opened_pr
+                    && opened.key == pr_key
+                {
+                    opened.pending_confirm = None;
+                }
+                if let Some(agent_cfg) = chosen {
+                    self.start_agent_thread_for_pr(pr_key, agent_cfg, model_override)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleNewAgentComposer => {
+                self.show_new_agent_composer = !self.show_new_agent_composer;
+                Task::none()
+            }
+            Message::AgentComposerPromptChanged(val) => {
+                self.agent_composer_prompt = val;
+                Task::none()
+            }
+            Message::AgentComposerAgentSelected(agent_cfg) => {
+                self.agent_composer_agent_id = Some(agent_cfg.id);
+                self.agent_composer_model = ModelOverride::default();
+                Task::none()
+            }
+            Message::AgentComposerModelChoiceChanged(choice) => {
+                self.agent_composer_model.choice = choice;
+                Task::none()
+            }
+            Message::AgentComposerCustomModelChanged(val) => {
+                self.agent_composer_model.choice = ModelChoice::Custom;
+                self.agent_composer_model.custom_input = val;
+                Task::none()
+            }
+            Message::RunAgentComposer => {
+                let prompt = self.agent_composer_prompt.trim().to_string();
+                if prompt.is_empty() {
+                    self.set_notice(NoticeKind::Warning, "Enter a prompt to send to the agent.");
+                    return Task::none();
+                }
+                let Some(agent_cfg) = self.composer_agent().cloned() else {
+                    self.set_notice(
+                        NoticeKind::Warning,
+                        "Add at least one agent first before running.",
+                    );
+                    return Task::none();
+                };
+                let model_override = self.agent_composer_model.clone();
+                self.agent_composer_prompt.clear();
+                self.show_new_agent_composer = false;
+                self.spawn_new_agent_thread(agent_cfg, prompt, None, model_override)
+            }
+            Message::ThreadModelChoiceChanged { thread_id, choice } => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    thread.model_override.choice = choice;
+                }
+                Task::none()
+            }
+            Message::ThreadCustomModelChanged { thread_id, value } => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    thread.model_override.choice = ModelChoice::Custom;
+                    thread.model_override.custom_input = value;
+                }
+                Task::none()
+            }
+            Message::AgentFollowupInputChanged { thread_id, value } => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    thread.followup_input = value;
+                }
+                Task::none()
+            }
+            Message::SendAgentFollowup(thread_id) => self.send_agent_followup(thread_id),
+            Message::RetryAgentTurn {
+                thread_id,
+                turn_idx,
+            } => self.retry_agent_turn(thread_id, turn_idx),
+            Message::ToggleAgentStderr(thread_id) => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    let next = !thread.any_stderr_visible();
+                    for turn in &mut thread.turns {
+                        if !turn.stderr.trim().is_empty() {
+                            turn.show_stderr = next;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleAgentTurnStderr {
+                thread_id,
+                turn_idx,
+            } => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id)
+                    && let Some(turn) = thread.turns.get_mut(turn_idx)
+                {
+                    turn.show_stderr = !turn.show_stderr;
+                }
+                Task::none()
+            }
+            Message::StopAgentThread(thread_id) => {
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    if let Some(stream_id) = thread.active_stream_id.take()
+                        && let Some(handle) = self.active_agent_handles.remove(&stream_id)
+                    {
+                        handle.abort();
+                    }
+                    if let Some(turn) = thread.turns.last_mut()
+                        && matches!(turn.status, AgentRunStatus::Running)
+                    {
+                        turn.status = AgentRunStatus::Stopped;
+                        turn.finished_at = Some(Utc::now());
+                        turn.stdout_md = parse_markdown(&turn.stdout);
+                        thread.updated_at = Utc::now();
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectAgentThread(thread_id) => {
+                self.active_agent_thread_id = Some(thread_id);
+                self.show_new_agent_composer = false;
+                Task::none()
+            }
+            Message::RemoveAgentThread(thread_id) => {
+                if let Some(pos) = self.agent_threads.iter().position(|t| t.id == thread_id) {
+                    if let Some(stream_id) = self.agent_threads[pos].active_stream_id.take()
+                        && let Some(handle) = self.active_agent_handles.remove(&stream_id)
+                    {
+                        handle.abort();
+                    }
+                    self.agent_threads.remove(pos);
+                    if self.active_agent_thread_id == Some(thread_id) {
+                        self.active_agent_thread_id = self.agent_threads.first().map(|t| t.id);
+                    }
+                }
+                Task::none()
+            }
+            Message::ClearAgentThreads => {
+                self.agent_threads.retain(|t| t.is_running());
+                if self
+                    .active_agent_thread_id
+                    .is_some_and(|id| !self.agent_threads.iter().any(|t| t.id == id))
+                {
+                    self.active_agent_thread_id = self.agent_threads.first().map(|t| t.id);
+                }
+                Task::none()
+            }
+            Message::ToggleAgentRenderMarkdown(enabled) => {
+                self.agent_render_markdown = enabled;
+                Task::none()
+            }
+            Message::OpenAgentPr(key) => {
+                let in_watch_only = self.watch_prs.iter().any(|p| p.key == key)
+                    && !self.all_prs.iter().any(|p| p.key == key);
+                if in_watch_only {
+                    self.active_section = SidebarSection::NeedReview;
+                } else {
+                    self.active_section = SidebarSection::Repositories;
+                    if let Some(selected) = &self.selected_repo {
+                        let repo_name = format!("{}/{}", key.owner, key.repo);
+                        if !selected.as_str().eq_ignore_ascii_case(&repo_name) {
+                            self.selected_repo = None;
+                        }
+                    }
+                }
+                self.update(Message::OpenPr(key))
+            }
+            Message::AgentStreamUpdate {
+                thread_id,
+                turn_idx,
+                stream_id,
+                event,
+            } => {
+                let is_viewing = self.active_agent_thread_id == Some(thread_id);
+                if let Some(thread) = self.agent_threads.iter_mut().find(|t| t.id == thread_id) {
+                    if thread.active_stream_id != Some(stream_id) {
+                        return Task::none();
+                    }
+                    if let Some(turn) = thread.turns.get_mut(turn_idx) {
+                        match event {
+                            AgentStreamEvent::Stdout(chunk) => {
+                                turn.stdout.push_str(&chunk);
+                                thread.updated_at = Utc::now();
+                                if is_viewing && self.active_section == SidebarSection::Agent {
+                                    return operation::snap_to_end(agent_thread_scroll_id(
+                                        thread_id,
+                                    ));
+                                }
+                            }
+                            AgentStreamEvent::Stderr(chunk) => {
+                                turn.stderr.push_str(&chunk);
+                                thread.updated_at = Utc::now();
+                            }
+                            AgentStreamEvent::Finished { error } => {
+                                self.active_agent_handles.remove(&stream_id);
+                                thread.active_stream_id = None;
+                                turn.finished_at = Some(Utc::now());
+                                turn.stdout_md = parse_markdown(&turn.stdout);
+                                if error.is_some()
+                                    || (turn.stdout.trim().is_empty()
+                                        && !turn.stderr.trim().is_empty())
+                                {
+                                    turn.show_stderr = true;
+                                }
+                                turn.status = match error {
+                                    Some(err) => AgentRunStatus::Failed(err),
+                                    None => AgentRunStatus::Completed,
+                                };
+                                thread.updated_at = Utc::now();
+                                if is_viewing
+                                    && self.active_section == SidebarSection::Agent
+                                    && turn_idx > 0
+                                {
+                                    return operation::snap_to_end(agent_thread_scroll_id(
+                                        thread_id,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+
             // === Auth ===
             Message::AuthResolved { request_id, auth } => {
                 if request_id != self.auth_request_id {
@@ -1114,6 +1770,11 @@ impl App {
             }
             Message::SelectSidebarSection(section) => {
                 self.active_section = section;
+                if section != SidebarSection::Agent
+                    && let Some(opened) = &mut self.opened_pr
+                {
+                    opened.expanded = false;
+                }
                 let scroll_reset = operation::snap_to(pr_list_scroll_id(), RelativeOffset::START);
                 if section == SidebarSection::NeedReview
                     && !self.watched_repos.is_empty()
@@ -1170,6 +1831,17 @@ impl App {
             }
             Message::RepoSelected(repo) => {
                 self.active_section = SidebarSection::Repositories;
+                if let Some(opened) = &mut self.opened_pr {
+                    opened.expanded = false;
+                }
+                if let Some(target_repo) = &repo
+                    && let Some(opened) = &self.opened_pr
+                {
+                    let opened_repo = format!("{}/{}", opened.key.owner, opened.key.repo);
+                    if !opened_repo.eq_ignore_ascii_case(target_repo.as_str()) {
+                        self.opened_pr = None;
+                    }
+                }
                 self.selected_repo = repo;
                 operation::snap_to(pr_list_scroll_id(), RelativeOffset::START)
             }
@@ -1180,18 +1852,73 @@ impl App {
                 operation::snap_to(pr_list_scroll_id(), RelativeOffset::START)
             }
 
+            // === Starred Repositories ===
+            Message::ToggleStarRepoInput => {
+                self.show_star_repo_input = !self.show_star_repo_input;
+                self.star_repo_error = None;
+                if self.show_star_repo_input
+                    && self.auth.is_some()
+                    && !self.accessible_repos_loading
+                {
+                    self.accessible_repos_loading = true;
+                    return self.fetch_accessible_repos_task();
+                }
+                Task::none()
+            }
+            Message::StarRepoInputChanged(val) => {
+                self.star_repo_input = val;
+                self.star_repo_error = None;
+                Task::none()
+            }
+            Message::AddStarredRepo => {
+                let raw = self.star_repo_input.trim().to_string();
+                if raw.is_empty() {
+                    return Task::none();
+                }
+                match normalize_repo_input(&raw) {
+                    Ok(repo) => self.add_starred_repo(repo),
+                    Err(err) => {
+                        if let Some(best) = self.fuzzy_star_suggestions(1).into_iter().next() {
+                            self.add_starred_repo(best)
+                        } else {
+                            self.star_repo_error = Some(err);
+                            Task::none()
+                        }
+                    }
+                }
+            }
+            Message::QuickStarRepo(repo) => self.add_starred_repo(repo),
+            Message::RemoveStarredRepo(repo) => {
+                self.starred_repos
+                    .retain(|r| !r.as_str().eq_ignore_ascii_case(repo.as_str()));
+                if self
+                    .selected_repo
+                    .as_ref()
+                    .is_some_and(|sel| sel.as_str().eq_ignore_ascii_case(repo.as_str()))
+                    && self.pr_count_for_repo(&repo) == 0
+                {
+                    self.selected_repo = None;
+                }
+                self.persist_config();
+                Task::none()
+            }
+
             // === User PR Fetching ===
             Message::FetchPrs => {
                 self.sync_active_session_id();
                 self.persist_config();
                 self.detail_cache.clear();
+                let mut tasks = vec![self.start_fetch_prs(false)];
+                if self.auth.is_some() && !self.accessible_repos_loading {
+                    self.accessible_repos_loading = true;
+                    tasks.push(self.fetch_accessible_repos_task());
+                }
                 if self.active_section == SidebarSection::NeedReview
                     && !self.watched_repos.is_empty()
                 {
-                    Task::batch([self.start_fetch_prs(false), self.start_poll_watched_repos()])
-                } else {
-                    self.start_fetch_prs(false)
+                    tasks.push(self.start_poll_watched_repos());
                 }
+                Task::batch(tasks)
             }
             Message::LoadMorePrs => self.start_fetch_prs(true),
             Message::PrsLoaded {
@@ -1240,7 +1967,11 @@ impl App {
                         }
 
                         if let Some(selected) = &self.selected_repo
-                            && !self.all_prs.iter().any(|pr| &pr.repo == selected)
+                            && !self
+                                .all_prs
+                                .iter()
+                                .any(|pr| pr.repo.as_str().eq_ignore_ascii_case(selected.as_str()))
+                            && !self.is_repo_starred(selected)
                         {
                             self.selected_repo = None;
                         }
@@ -1491,19 +2222,18 @@ impl App {
 
                 if let Some(cached) = self.detail_cache.get(&key).cloned() {
                     let expanded = self.opened_pr.as_ref().map(|o| o.expanded).unwrap_or(false);
-                    self.opened_pr = Some(OpenedPrState::from_detail(
-                        cached,
-                        DetailTab::Overview,
-                        expanded,
-                        String::new(),
-                        HashSet::new(),
-                        self.default_merge_method,
-                    ));
+                    let mut state = OpenedPrState::loading(key);
+                    state.expanded = expanded;
+                    state.merge_method = self.default_merge_method;
+                    state.selected_agent_id = self.default_agent_id.clone();
+                    state.apply_detail(cached);
+                    self.opened_pr = Some(state);
                     return scroll_reset;
                 }
 
                 let mut state = OpenedPrState::loading(key.clone());
                 state.merge_method = self.default_merge_method;
+                state.selected_agent_id = self.default_agent_id.clone();
                 if let Some(prev) = &self.opened_pr {
                     state.expanded = prev.expanded;
                 }
@@ -1599,9 +2329,13 @@ impl App {
                 let Some(opened) = &self.opened_pr else {
                     return Task::none();
                 };
+                let key = opened.key.clone();
                 let action = match opened.pending_confirm {
                     Some(PendingPrConfirm::Merge) => PrAction::Merge(opened.merge_method),
                     Some(PendingPrConfirm::Close) => PrAction::Close,
+                    Some(PendingPrConfirm::SendToAgent) => {
+                        return self.update(Message::ConfirmSendToAgent(key));
+                    }
                     None => return Task::none(),
                 };
                 self.start_pr_action(action)
@@ -1683,19 +2417,7 @@ impl App {
                             *existing = detail.summary.clone();
                         }
                         self.detail_cache.insert(key, detail.clone());
-                        let active_tab = opened.active_tab;
-                        let expanded = opened.expanded;
-                        let files_filter = opened.files_filter.clone();
-                        let expanded_files = opened.expanded_files.clone();
-                        let merge_method = opened.merge_method;
-                        self.opened_pr = Some(OpenedPrState::from_detail(
-                            detail,
-                            active_tab,
-                            expanded,
-                            files_filter,
-                            expanded_files,
-                            merge_method,
-                        ));
+                        opened.apply_detail(detail);
                     }
                     Err(err) => {
                         opened.loading = false;
@@ -1712,9 +2434,23 @@ impl App {
                 self.open_external_url(&url);
                 Task::none()
             }
-            Message::CopyText { label, value } => {
-                self.set_notice(NoticeKind::Success, format!("Copied {label}: {value}"));
-                iced::clipboard::write(value)
+            Message::CopyText { key, value } => {
+                self.copied_seq = self.copied_seq.wrapping_add(1);
+                let seq = self.copied_seq;
+                self.copied_key = Some(key);
+                let clear_task = Task::perform(
+                    async {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    },
+                    move |_| Message::ClearCopiedFeedback(seq),
+                );
+                Task::batch([iced::clipboard::write(value), clear_task])
+            }
+            Message::ClearCopiedFeedback(seq) => {
+                if seq == self.copied_seq {
+                    self.copied_key = None;
+                }
+                Task::none()
             }
             Message::DismissNotice => {
                 self.notice_banner = None;
@@ -1813,6 +2549,7 @@ impl App {
                         .into_iter()
                         .map(|pr| pr.key.clone())
                         .collect(),
+                    SidebarSection::Agent => Vec::new(),
                 };
 
                 if visible_keys.is_empty() {
@@ -1860,6 +2597,7 @@ impl App {
                         SidebarSection::NeedReview => {
                             self.visible_watch_prs().first().map(|pr| pr.key.clone())
                         }
+                        SidebarSection::Agent => None,
                     };
                     if let Some(key) = first {
                         self.update(Message::OpenPr(key))
@@ -1925,71 +2663,92 @@ impl App {
 
         let top = ui::top_bar::view(self);
 
-        let left_pane: Element<'_, Message> = match self.active_section {
-            SidebarSection::Repositories => {
-                let visible_prs = filter_prs(
-                    &self.all_prs,
-                    self.selected_repo.as_ref(),
-                    &self.search_query,
-                );
-                ui::pr_list::view(self, visible_prs)
-            }
-            SidebarSection::NeedReview => {
-                let visible_watch = self.visible_watch_prs();
-                ui::need_review::view(self, visible_watch)
-            }
-        };
+        let center_right: Element<'_, Message> = if self.active_section == SidebarSection::Agent {
+            container(ui::agent_view::view(self))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true)
+                .into()
+        } else {
+            let left_pane: Element<'_, Message> = match self.active_section {
+                SidebarSection::Repositories => {
+                    let visible_prs = filter_prs(
+                        &self.all_prs,
+                        self.selected_repo.as_ref(),
+                        &self.search_query,
+                    );
+                    ui::pr_list::view(self, visible_prs)
+                }
+                SidebarSection::NeedReview => {
+                    let visible_watch = self.visible_watch_prs();
+                    ui::need_review::view(self, visible_watch)
+                }
+                SidebarSection::Agent => unreachable!(),
+            };
 
-        let find_fallback = |key: &PrKey| {
-            self.all_prs
-                .iter()
-                .find(|pr| &pr.key == key)
-                .or_else(|| self.watch_prs.iter().find(|pr| &pr.key == key))
-        };
+            let find_fallback = |key: &PrKey| {
+                self.all_prs
+                    .iter()
+                    .find(|pr| &pr.key == key)
+                    .or_else(|| self.watch_prs.iter().find(|pr| &pr.key == key))
+            };
 
-        let center_right: Element<'_, Message> = match &self.opened_pr {
-            Some(opened) if opened.expanded => {
-                let fallback = find_fallback(&opened.key);
-                let is_mine = opened
-                    .detail
-                    .as_ref()
-                    .map(|d| self.is_my_pr(&d.summary))
-                    .or_else(|| fallback.map(|s| self.is_my_pr(s)))
-                    .unwrap_or(false);
-                container(ui::pr_detail::view(opened, fallback, is_mine))
+            match &self.opened_pr {
+                Some(opened) if opened.expanded => {
+                    let fallback = find_fallback(&opened.key);
+                    let is_mine = opened
+                        .detail
+                        .as_ref()
+                        .map(|d| self.is_my_pr(&d.summary))
+                        .or_else(|| fallback.map(|s| self.is_my_pr(s)))
+                        .unwrap_or(false);
+                    container(ui::pr_detail::view(
+                        opened,
+                        fallback,
+                        is_mine,
+                        &self.agents,
+                        self.copied_key.as_deref(),
+                    ))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .clip(true)
                     .into()
-            }
-            Some(opened) => {
-                let fallback = find_fallback(&opened.key);
-                let is_mine = opened
-                    .detail
-                    .as_ref()
-                    .map(|d| self.is_my_pr(&d.summary))
-                    .or_else(|| fallback.map(|s| self.is_my_pr(s)))
-                    .unwrap_or(false);
-                row![
-                    container(left_pane)
-                        .width(Length::FillPortion(5))
-                        .height(Length::Fill)
-                        .clip(true),
-                    container(ui::pr_detail::view(opened, fallback, is_mine))
+                }
+                Some(opened) => {
+                    let fallback = find_fallback(&opened.key);
+                    let is_mine = opened
+                        .detail
+                        .as_ref()
+                        .map(|d| self.is_my_pr(&d.summary))
+                        .or_else(|| fallback.map(|s| self.is_my_pr(s)))
+                        .unwrap_or(false);
+                    row![
+                        container(left_pane)
+                            .width(Length::FillPortion(5))
+                            .height(Length::Fill)
+                            .clip(true),
+                        container(ui::pr_detail::view(
+                            opened,
+                            fallback,
+                            is_mine,
+                            &self.agents,
+                            self.copied_key.as_deref(),
+                        ))
                         .width(Length::FillPortion(6))
                         .height(Length::Fill)
                         .clip(true),
-                ]
-                .spacing(12)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+                    ]
+                    .spacing(12)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                }
+                None => container(left_pane)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .into(),
             }
-            None => container(left_pane)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .into(),
         };
 
         let workspace = container(center_right)
@@ -2019,6 +2778,308 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+
+    pub fn default_agent(&self) -> Option<&AgentConfig> {
+        self.default_agent_id
+            .as_deref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == id))
+            .or_else(|| self.agents.first())
+    }
+
+    pub fn composer_agent(&self) -> Option<&AgentConfig> {
+        self.agent_composer_agent_id
+            .as_deref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == id))
+            .or_else(|| self.default_agent())
+    }
+
+    pub fn is_copied(&self, key: &str) -> bool {
+        self.copied_key.as_deref() == Some(key)
+    }
+
+    pub fn active_agent_thread(&self) -> Option<&AgentThread> {
+        self.active_agent_thread_id
+            .and_then(|id| self.agent_threads.iter().find(|t| t.id == id))
+            .or_else(|| self.agent_threads.first())
+    }
+
+    pub fn running_agent_count(&self) -> usize {
+        self.agent_threads.iter().filter(|t| t.is_running()).count()
+    }
+
+    fn pr_summary_for_key(&self, key: &PrKey) -> Option<PullRequestSummary> {
+        if let Some(opened) = &self.opened_pr
+            && opened.key == *key
+            && let Some(detail) = &opened.detail
+        {
+            return Some(detail.summary.clone());
+        }
+        if let Some(cached) = self.detail_cache.get(key) {
+            return Some(cached.summary.clone());
+        }
+        self.all_prs
+            .iter()
+            .chain(self.watch_prs.iter())
+            .find(|p| p.key == *key)
+            .cloned()
+    }
+
+    fn upsert_agent(&mut self, agent_cfg: AgentConfig) {
+        let is_first = self.agents.is_empty();
+        let id = agent_cfg.id.clone();
+        if let Some(existing) = self.agents.iter_mut().find(|a| a.id == id) {
+            *existing = agent_cfg;
+        } else {
+            self.agents.push(agent_cfg);
+        }
+        if is_first || self.default_agent_id.is_none() {
+            self.default_agent_id = Some(id.clone());
+        }
+        if self.agent_composer_agent_id.is_none() {
+            self.agent_composer_agent_id = Some(id);
+        }
+    }
+
+    fn start_agent_thread_for_pr(
+        &mut self,
+        pr_key: PrKey,
+        agent_cfg: AgentConfig,
+        model_override: ModelOverride,
+    ) -> Task<Message> {
+        let Some(pr) = self.pr_summary_for_key(&pr_key) else {
+            if let Some(opened) = &mut self.opened_pr
+                && opened.key == pr_key
+            {
+                opened.action_error = Some("Wait for PR details to finish loading.".to_string());
+            }
+            return Task::none();
+        };
+
+        let prompt = agent::render_review_prompt(&self.agent_prompt_template, &pr);
+        self.agent_composer_agent_id = Some(agent_cfg.id.clone());
+        self.show_new_agent_composer = false;
+        self.active_section = SidebarSection::Agent;
+
+        self.spawn_new_agent_thread(agent_cfg, prompt, Some(pr), model_override)
+    }
+
+    fn spawn_new_agent_thread(
+        &mut self,
+        agent_cfg: AgentConfig,
+        prompt: String,
+        pr: Option<PullRequestSummary>,
+        model_override: ModelOverride,
+    ) -> Task<Message> {
+        let thread_id = self.next_agent_thread_id;
+        self.next_agent_thread_id = self.next_agent_thread_id.wrapping_add(1);
+
+        let stream_id = self.next_agent_stream_id;
+        self.next_agent_stream_id = self.next_agent_stream_id.wrapping_add(1);
+
+        let override_str = model_override.effective_model().map(ToString::to_string);
+        let model_used = override_str.clone().or_else(|| agent_cfg.model.clone());
+        let rendered_cmd =
+            agent::render_agent_command(&agent_cfg, &prompt, pr.as_ref(), override_str.as_deref());
+        let now = Utc::now();
+        let turn = AgentTurn {
+            user_prompt: prompt,
+            #[cfg(test)]
+            command_preview: rendered_cmd.clone(),
+            model_used,
+            stdout: String::new(),
+            stdout_md: Vec::new(),
+            stderr: String::new(),
+            show_stderr: false,
+            status: AgentRunStatus::Running,
+            started_at: now,
+            finished_at: None,
+        };
+
+        let thread = AgentThread {
+            id: thread_id,
+            agent: agent_cfg.clone(),
+            pr,
+            model_override,
+            turns: vec![turn],
+            followup_input: String::new(),
+            active_stream_id: Some(stream_id),
+            updated_at: now,
+        };
+
+        self.agent_threads.insert(0, thread);
+        self.active_agent_thread_id = Some(thread_id);
+
+        let stream = agent::stream_agent_run(agent_cfg, rendered_cmd);
+        let (task, handle) = Task::stream(stream)
+            .map(move |event| Message::AgentStreamUpdate {
+                thread_id,
+                turn_idx: 0,
+                stream_id,
+                event,
+            })
+            .abortable();
+
+        self.active_agent_handles.insert(stream_id, handle);
+        Task::batch([
+            operation::snap_to(agent_thread_scroll_id(thread_id), RelativeOffset::START),
+            task,
+        ])
+    }
+
+    fn send_agent_followup(&mut self, thread_id: u64) -> Task<Message> {
+        let Some(thread_pos) = self.agent_threads.iter().position(|t| t.id == thread_id) else {
+            return Task::none();
+        };
+
+        if self.agent_threads[thread_pos].is_running() {
+            return Task::none();
+        }
+
+        let followup = self.agent_threads[thread_pos]
+            .followup_input
+            .trim()
+            .to_string();
+        if followup.is_empty() {
+            return Task::none();
+        }
+
+        let prior_turns: Vec<(String, String)> = self.agent_threads[thread_pos]
+            .turns
+            .iter()
+            .filter(|t| !t.stdout.trim().is_empty())
+            .map(|t| (t.user_prompt.clone(), t.stdout.clone()))
+            .collect();
+        let pr = self.agent_threads[thread_pos].pr.clone();
+        let agent_cfg = self.agent_threads[thread_pos].agent.clone();
+        let override_str = self.agent_threads[thread_pos]
+            .model_override
+            .effective_model()
+            .map(ToString::to_string);
+        let model_used = override_str.clone().or_else(|| agent_cfg.model.clone());
+
+        let full_prompt = agent::build_followup_prompt(pr.as_ref(), &prior_turns, &followup);
+        let rendered_cmd = agent::render_agent_command(
+            &agent_cfg,
+            &full_prompt,
+            pr.as_ref(),
+            override_str.as_deref(),
+        );
+
+        let stream_id = self.next_agent_stream_id;
+        self.next_agent_stream_id = self.next_agent_stream_id.wrapping_add(1);
+
+        let now = Utc::now();
+        let turn_idx = self.agent_threads[thread_pos].turns.len();
+        self.agent_threads[thread_pos].followup_input.clear();
+        self.agent_threads[thread_pos].active_stream_id = Some(stream_id);
+        self.agent_threads[thread_pos].updated_at = now;
+        self.agent_threads[thread_pos].turns.push(AgentTurn {
+            user_prompt: followup,
+            #[cfg(test)]
+            command_preview: rendered_cmd.clone(),
+            model_used,
+            stdout: String::new(),
+            stdout_md: Vec::new(),
+            stderr: String::new(),
+            show_stderr: false,
+            status: AgentRunStatus::Running,
+            started_at: now,
+            finished_at: None,
+        });
+
+        let stream = agent::stream_agent_run(agent_cfg, rendered_cmd);
+        let (task, handle) = Task::stream(stream)
+            .map(move |event| Message::AgentStreamUpdate {
+                thread_id,
+                turn_idx,
+                stream_id,
+                event,
+            })
+            .abortable();
+
+        self.active_agent_handles.insert(stream_id, handle);
+        Task::batch([
+            operation::snap_to_end(agent_thread_scroll_id(thread_id)),
+            task,
+        ])
+    }
+
+    fn retry_agent_turn(&mut self, thread_id: u64, turn_idx: usize) -> Task<Message> {
+        let Some(thread_pos) = self.agent_threads.iter().position(|t| t.id == thread_id) else {
+            return Task::none();
+        };
+        if self.agent_threads[thread_pos].is_running()
+            || turn_idx >= self.agent_threads[thread_pos].turns.len()
+        {
+            return Task::none();
+        }
+
+        let user_prompt = self.agent_threads[thread_pos].turns[turn_idx]
+            .user_prompt
+            .clone();
+        let pr = self.agent_threads[thread_pos].pr.clone();
+        let agent_cfg = self.agent_threads[thread_pos].agent.clone();
+        let override_str = self.agent_threads[thread_pos]
+            .model_override
+            .effective_model()
+            .map(ToString::to_string);
+        let model_used = override_str.clone().or_else(|| agent_cfg.model.clone());
+
+        let prompt_to_run = if turn_idx == 0 {
+            user_prompt.clone()
+        } else {
+            let prior_turns: Vec<(String, String)> = self.agent_threads[thread_pos].turns
+                [..turn_idx]
+                .iter()
+                .filter(|t| !t.stdout.trim().is_empty())
+                .map(|t| (t.user_prompt.clone(), t.stdout.clone()))
+                .collect();
+            agent::build_followup_prompt(pr.as_ref(), &prior_turns, &user_prompt)
+        };
+
+        let rendered_cmd = agent::render_agent_command(
+            &agent_cfg,
+            &prompt_to_run,
+            pr.as_ref(),
+            override_str.as_deref(),
+        );
+
+        let stream_id = self.next_agent_stream_id;
+        self.next_agent_stream_id = self.next_agent_stream_id.wrapping_add(1);
+
+        let now = Utc::now();
+        self.agent_threads[thread_pos].active_stream_id = Some(stream_id);
+        self.agent_threads[thread_pos].updated_at = now;
+        let turn = &mut self.agent_threads[thread_pos].turns[turn_idx];
+        #[cfg(test)]
+        {
+            turn.command_preview = rendered_cmd.clone();
+        }
+        turn.model_used = model_used;
+        turn.stdout.clear();
+        turn.stdout_md.clear();
+        turn.stderr.clear();
+        turn.show_stderr = false;
+        turn.status = AgentRunStatus::Running;
+        turn.started_at = now;
+        turn.finished_at = None;
+
+        let stream = agent::stream_agent_run(agent_cfg, rendered_cmd);
+        let (task, handle) = Task::stream(stream)
+            .map(move |event| Message::AgentStreamUpdate {
+                thread_id,
+                turn_idx,
+                stream_id,
+                event,
+            })
+            .abortable();
+
+        self.active_agent_handles.insert(stream_id, handle);
+        Task::batch([
+            operation::snap_to_end(agent_thread_scroll_id(thread_id)),
+            task,
+        ])
     }
 
     fn set_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
@@ -2159,10 +3220,14 @@ impl App {
         self.notice_banner = None;
         self.status = LoadStatus::Idle;
 
-        // Swap watched repos for the new server
+        // Swap watched & starred repos for the new server
         self.accessible_repos.clear();
         self.accessible_repos_loading = false;
         self.watched_repos = self.config.watched_repos_for_server(&self.active_server);
+        self.starred_repos = self.config.starred_repos_for_server(&self.active_server);
+        self.show_star_repo_input = false;
+        self.star_repo_input.clear();
+        self.star_repo_error = None;
         self.watch_prs.clear();
         self.watch_status = LoadStatus::Idle;
         self.watch_last_checked = None;
@@ -2177,6 +3242,25 @@ impl App {
 
         self.persist_config();
         self.start_resolve_auth()
+    }
+
+    fn add_starred_repo(&mut self, repo: RepoId) -> Task<Message> {
+        if !self.is_repo_starred(&repo) {
+            self.starred_repos.push(repo.clone());
+            self.persist_config();
+            self.set_notice(NoticeKind::Success, format!("Starred {}", repo.as_str()));
+        } else {
+            self.set_notice(
+                NoticeKind::Info,
+                format!("{} is already starred.", repo.as_str()),
+            );
+        }
+        self.star_repo_input.clear();
+        self.star_repo_error = None;
+        self.show_star_repo_input = false;
+        self.active_section = SidebarSection::Repositories;
+        self.selected_repo = Some(repo);
+        operation::snap_to(pr_list_scroll_id(), RelativeOffset::START)
     }
 
     fn register_watched_repo(&mut self, repo: RepoId) -> Task<Message> {
@@ -2476,13 +3560,184 @@ impl App {
                     .collect(),
             );
         }
+        if self.starred_repos.is_empty() {
+            self.config
+                .starred_repos
+                .remove(&self.active_server.base_url);
+        } else {
+            self.config.starred_repos.insert(
+                self.active_server.base_url.clone(),
+                self.starred_repos
+                    .iter()
+                    .map(|r| r.as_str().to_string())
+                    .collect(),
+            );
+        }
         self.config.notify_on_new_pr = self.notify_on_new_pr;
         self.config.watch_exclude_drafts = self.watch_exclude_drafts;
         self.config.watch_poll_seconds = self.watch_poll_interval.seconds();
         self.config.theme = self.theme_preset;
         self.config.default_merge_method = self.default_merge_method;
         self.config.sidebar_visible = self.sidebar_visible;
+        self.config.agents = self.agents.clone();
+        self.config.default_agent_id = self.default_agent_id.clone();
+        self.config.agent_prompt_template = self.agent_prompt_template.clone();
 
         let _ = self.config.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::pr::PrState;
+
+    fn make_pr(repo: &str, number: u64, title: &str) -> PullRequestSummary {
+        let repo_id = RepoId::new(repo);
+        let key = PrKey::from_repo_id(&repo_id, number).unwrap();
+        PullRequestSummary {
+            id: format!("PR_{repo}_{number}"),
+            key,
+            repo: repo_id,
+            number,
+            title: title.to_string(),
+            url: format!("https://github.com/{repo}/pull/{number}"),
+            state: PrState::Open,
+            is_draft: false,
+            author: "alex".to_string(),
+            head_ref: format!("feat/{number}"),
+            base_ref: "main".to_string(),
+            additions: 12,
+            deletions: 3,
+            changed_files: 2,
+            review_decision: None,
+            check_state: None,
+            labels: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn test_app_with_agent() -> App {
+        let (mut app, _) = App::boot();
+        app.agents = vec![AgentConfig::new("Claude", "claude", "", "").unwrap()];
+        app.default_agent_id = Some("claude".to_string());
+        app.agent_composer_agent_id = Some("claude".to_string());
+        app
+    }
+
+    #[test]
+    fn sending_different_prs_creates_isolated_threads_and_streams() {
+        let mut app = test_app_with_agent();
+        let pr_a = make_pr("acme/alpha", 10, "Fix alpha timeout");
+        let pr_b = make_pr("acme/beta", 20, "Add beta metrics");
+        let key_a = pr_a.key.clone();
+        let key_b = pr_b.key.clone();
+        app.all_prs = vec![pr_a, pr_b];
+
+        // Open PR A, select model override "opus", confirm send
+        let _ = app.update(Message::OpenPr(key_a.clone()));
+        let _ = app.update(Message::SendPrToAgentClicked(key_a.clone()));
+        let _ = app.update(Message::SelectedPrModelChoiceChanged(ModelChoice::Preset(
+            "opus".to_string(),
+        )));
+        let _ = app.update(Message::ConfirmSendToAgent(key_a.clone()));
+
+        // Open PR B, leave default model, confirm send
+        let _ = app.update(Message::OpenPr(key_b.clone()));
+        let _ = app.update(Message::SendPrToAgentClicked(key_b.clone()));
+        let _ = app.update(Message::ConfirmSendToAgent(key_b.clone()));
+
+        assert_eq!(app.agent_threads.len(), 2);
+        let thread_b = &app.agent_threads[0];
+        let thread_a = &app.agent_threads[1];
+
+        assert_eq!(thread_a.pr_key(), Some(&key_a));
+        assert_eq!(thread_b.pr_key(), Some(&key_b));
+        assert_ne!(thread_a.id, thread_b.id);
+        assert_ne!(thread_a.active_stream_id, thread_b.active_stream_id);
+        assert!(
+            thread_a.turns[0]
+                .command_preview
+                .contains("claude -p --model 'opus'")
+        );
+        assert_eq!(thread_a.turns[0].model_used.as_deref(), Some("opus"));
+        assert!(thread_a.turns[0].command_preview.contains("acme/alpha#10"));
+        assert!(!thread_b.turns[0].command_preview.contains("--model"));
+        assert!(thread_b.turns[0].command_preview.contains("acme/beta#20"));
+
+        let id_a = thread_a.id;
+        let stream_a = thread_a.active_stream_id.unwrap();
+        let id_b = thread_b.id;
+        let stream_b = thread_b.active_stream_id.unwrap();
+
+        let _ = app.update(Message::AgentStreamUpdate {
+            thread_id: id_a,
+            turn_idx: 0,
+            stream_id: stream_a,
+            event: AgentStreamEvent::Stdout("Review for alpha#10".to_string()),
+        });
+        let _ = app.update(Message::AgentStreamUpdate {
+            thread_id: id_b,
+            turn_idx: 0,
+            stream_id: stream_b,
+            event: AgentStreamEvent::Stdout("Review for beta#20".to_string()),
+        });
+        // Stderr warnings stay separated from stdout
+        let _ = app.update(Message::AgentStreamUpdate {
+            thread_id: id_a,
+            turn_idx: 0,
+            stream_id: stream_a,
+            event: AgentStreamEvent::Stderr("settings warning".to_string()),
+        });
+
+        let a = app.agent_threads.iter().find(|t| t.id == id_a).unwrap();
+        let b = app.agent_threads.iter().find(|t| t.id == id_b).unwrap();
+        assert_eq!(a.turns[0].stdout, "Review for alpha#10");
+        assert_eq!(a.turns[0].stderr, "settings warning");
+        assert_eq!(b.turns[0].stdout, "Review for beta#20");
+        assert!(b.turns[0].stderr.is_empty());
+
+        // Finish thread A and send a follow-up discussion message on thread A only
+        let _ = app.update(Message::AgentStreamUpdate {
+            thread_id: id_a,
+            turn_idx: 0,
+            stream_id: stream_a,
+            event: AgentStreamEvent::Finished { error: None },
+        });
+        let _ = app.update(Message::AgentFollowupInputChanged {
+            thread_id: id_a,
+            value: "Can you suggest a fix for the timeout?".to_string(),
+        });
+        let _ = app.update(Message::SendAgentFollowup(id_a));
+
+        let a = app.agent_threads.iter().find(|t| t.id == id_a).unwrap();
+        let b = app.agent_threads.iter().find(|t| t.id == id_b).unwrap();
+        assert_eq!(a.turns.len(), 2);
+        assert_eq!(
+            a.turns[1].user_prompt,
+            "Can you suggest a fix for the timeout?"
+        );
+        assert!(a.turns[1].command_preview.contains("Review for alpha#10"));
+        assert!(a.followup_input.is_empty());
+        assert_eq!(b.turns.len(), 1);
+    }
+
+    #[test]
+    fn copy_text_uses_inline_copied_state_without_opening_notice_banner() {
+        let mut app = test_app_with_agent();
+        assert!(app.notice_banner.is_none());
+
+        let _ = app.update(Message::CopyText {
+            key: "agent-output-1".to_string(),
+            value: "A huge multi-line agent review...".to_string(),
+        });
+
+        assert!(app.notice_banner.is_none());
+        assert!(app.is_copied("agent-output-1"));
+        let seq = app.copied_seq;
+
+        let _ = app.update(Message::ClearCopiedFeedback(seq));
+        assert!(!app.is_copied("agent-output-1"));
     }
 }

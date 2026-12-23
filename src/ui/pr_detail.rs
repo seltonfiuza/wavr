@@ -5,7 +5,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length};
 
+use crate::agent;
 use crate::app::{DetailTab, Message, OpenedPrState, PendingPrConfirm, pr_detail_scroll_id};
+use crate::config::AgentConfig;
 use crate::domain::diff::{DiffLine, DiffLineKind};
 use crate::domain::pr::{
     ChangedFile, CheckState, MergeMethod, MergeableState, PrAction, PrState, PullRequestDetail,
@@ -17,6 +19,8 @@ pub fn view<'a>(
     opened: &'a OpenedPrState,
     fallback_summary: Option<&'a PullRequestSummary>,
     is_my_pr: bool,
+    agents: &'a [AgentConfig],
+    copied_key: Option<&'a str>,
 ) -> Element<'a, Message> {
     let now = Utc::now();
     let summary = opened
@@ -43,15 +47,25 @@ pub fn view<'a>(
     ];
 
     if let Some(url) = url_for_actions {
+        let url_copy_key = format!("pr-url-{}", opened.key);
+        let url_copied = copied_key == Some(url_copy_key.as_str());
         toolbar_actions.push(
-            button(text("Copy URL").size(11.5))
-                .padding([4, 9])
-                .style(theme::subtle_button_style)
-                .on_press(Message::CopyText {
-                    label: "PR URL".to_string(),
-                    value: url.clone(),
-                })
-                .into(),
+            button(
+                text(if url_copied { "Copied" } else { "Copy URL" })
+                    .size(11.5)
+                    .color(if url_copied {
+                        theme::palette().color_open
+                    } else {
+                        theme::palette().text_primary
+                    }),
+            )
+            .padding([4, 9])
+            .style(theme::subtle_button_style)
+            .on_press(Message::CopyText {
+                key: url_copy_key,
+                value: url.clone(),
+            })
+            .into(),
         );
         toolbar_actions.push(
             button(text("Browser").size(11.5))
@@ -107,16 +121,26 @@ pub fn view<'a>(
     .width(Length::Fill);
 
     if let Some(s) = summary {
+        let branch_copy_key = format!("pr-branch-{}", opened.key);
+        let branch_copied = copied_key == Some(branch_copy_key.as_str());
         let branch_btn = button(
-            text(format!("{} -> {}", s.head_ref, s.base_ref))
-                .size(11.5)
-                .color(theme::palette().text_secondary)
-                .wrapping(text::Wrapping::WordOrGlyph),
+            text(if branch_copied {
+                "Copied".to_string()
+            } else {
+                format!("{} -> {}", s.head_ref, s.base_ref)
+            })
+            .size(11.5)
+            .color(if branch_copied {
+                theme::palette().color_open
+            } else {
+                theme::palette().text_secondary
+            })
+            .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding([2, 8])
         .style(theme::subtle_button_style)
         .on_press(Message::CopyText {
-            label: "branch".to_string(),
+            key: branch_copy_key,
             value: s.head_ref.clone(),
         });
 
@@ -322,7 +346,7 @@ pub fn view<'a>(
         match opened.active_tab {
             DetailTab::Overview => overview_tab(opened, detail, now),
             DetailTab::Checks => checks_tab(detail),
-            DetailTab::Files => files_tab(opened, detail),
+            DetailTab::Files => files_tab(opened, detail, copied_key),
         }
     } else {
         container(
@@ -350,7 +374,7 @@ pub fn view<'a>(
     .height(Length::Fill);
 
     if let Some(s) = summary
-        && let Some(action_footer) = pr_actions_footer(opened, s, is_my_pr)
+        && let Some(action_footer) = pr_actions_footer(opened, s, is_my_pr, agents)
     {
         layout = layout.push(action_footer);
     }
@@ -368,11 +392,8 @@ fn pr_actions_footer<'a>(
     opened: &'a OpenedPrState,
     summary: &'a PullRequestSummary,
     is_my_pr: bool,
+    agents: &'a [AgentConfig],
 ) -> Option<Element<'a, Message>> {
-    if summary.state == PrState::Merged {
-        return None;
-    }
-
     let mut footer_col = column![].spacing(8).width(Length::Fill);
 
     if let Some(err) = &opened.action_error {
@@ -488,14 +509,114 @@ fn pr_actions_footer<'a>(
             );
             return Some(footer_col.into());
         }
+        Some(PendingPrConfirm::SendToAgent) => {
+            let selected_agent = opened
+                .selected_agent_id
+                .as_deref()
+                .and_then(|id| agents.iter().find(|a| a.id == id))
+                .or_else(|| agents.first());
+
+            let model_choices = agent::model_choices_for_agent(selected_agent);
+            let model_picker = pick_list(
+                model_choices,
+                Some(opened.model_override.choice.clone()),
+                Message::SelectedPrModelChoiceChanged,
+            )
+            .padding([5, 9])
+            .text_size(12)
+            .style(theme::pick_list_style)
+            .menu_style(theme::menu_style)
+            .width(Length::Fixed(148.0));
+
+            let mut config_row = row![
+                text(format!("Send #{} to", summary.number))
+                    .size(12)
+                    .color(theme::palette().text_primary),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if agents.len() > 1 {
+                let agent_picker =
+                    pick_list(agents, selected_agent, Message::SelectedPrAgentChanged)
+                        .padding([5, 9])
+                        .text_size(12)
+                        .style(theme::pick_list_style)
+                        .menu_style(theme::menu_style)
+                        .width(Length::Fixed(145.0));
+                config_row = config_row.push(agent_picker);
+            } else if let Some(ag) = selected_agent {
+                config_row = config_row.push(
+                    container(text(&ag.name).size(11.5))
+                        .padding([3, 8])
+                        .style(theme::pill_style(theme::palette().color_accent)),
+                );
+            }
+
+            config_row = config_row
+                .push(text("Model:").size(11.5).color(theme::palette().text_muted))
+                .push(model_picker);
+
+            if opened.model_override.is_custom() {
+                config_row = config_row.push(
+                    text_input(
+                        agent::custom_model_placeholder(selected_agent),
+                        &opened.model_override.custom_input,
+                    )
+                    .on_input(Message::SelectedPrCustomModelChanged)
+                    .on_submit(Message::ConfirmSendToAgent(opened.key.clone()))
+                    .padding([5, 8])
+                    .size(12)
+                    .style(theme::input_style)
+                    .width(Length::Fixed(195.0)),
+                );
+            }
+
+            let buttons_row = row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(12).wrapping(text::Wrapping::None),)
+                    .padding([5, 12])
+                    .style(theme::subtle_button_style)
+                    .on_press(Message::CancelPrConfirm),
+                button(text("Run Review").size(12).wrapping(text::Wrapping::None),)
+                    .padding([5, 14])
+                    .style(theme::solid_button_style(theme::palette().color_accent))
+                    .on_press(Message::ConfirmSendToAgent(opened.key.clone())),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let bar = column![config_row.wrap(), buttons_row]
+                .spacing(8)
+                .width(Length::Fill);
+
+            footer_col = footer_col.push(
+                container(bar)
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .style(theme::banner_style(theme::palette().color_accent)),
+            );
+            return Some(footer_col.into());
+        }
         None => {}
     }
 
-    let mut right_buttons: Vec<Element<'a, Message>> = Vec::new();
+    let send_agent_label = if agents.len() == 1 {
+        format!("Send to {}", agents[0].name)
+    } else {
+        "Send to Agent".to_string()
+    };
+
+    let mut right_buttons: Vec<Element<'a, Message>> = vec![
+        button(text(send_agent_label).size(12))
+            .padding([6, 11])
+            .style(theme::open_button_style(false))
+            .on_press(Message::SendPrToAgentClicked(opened.key.clone()))
+            .into(),
+    ];
 
     match summary.state {
         PrState::Open => {
-            // Secondary actions first (left side of right cluster), primary actions at the far right
             right_buttons.push(
                 button(text("Close PR").size(12))
                     .padding([6, 11])
@@ -551,7 +672,7 @@ fn pr_actions_footer<'a>(
                     .into(),
             );
         }
-        PrState::Merged => return None,
+        PrState::Merged => {}
     }
 
     let action_bar = container(
@@ -826,7 +947,11 @@ fn checks_tab<'a>(detail: &'a PullRequestDetail) -> Element<'a, Message> {
     col.into()
 }
 
-fn files_tab<'a>(opened: &'a OpenedPrState, detail: &'a PullRequestDetail) -> Element<'a, Message> {
+fn files_tab<'a>(
+    opened: &'a OpenedPrState,
+    detail: &'a PullRequestDetail,
+    copied_key: Option<&'a str>,
+) -> Element<'a, Message> {
     if detail.files.is_empty() {
         return container(
             text("No changed files returned.")
@@ -1030,6 +1155,7 @@ fn files_tab<'a>(opened: &'a OpenedPrState, detail: &'a PullRequestDetail) -> El
             diff_lines,
             detail.patches_error.as_deref(),
             &pr_files_url,
+            copied_key,
         );
 
         col = col.push(
@@ -1047,28 +1173,49 @@ fn file_diff_view<'a>(
     lines: &'a [DiffLine],
     patches_error: Option<&'a str>,
     pr_files_url: &str,
+    copied_key: Option<&'a str>,
 ) -> Element<'a, Message> {
+    let path_copy_key = format!("file-path-{}", file.path);
+    let path_copied = copied_key == Some(path_copy_key.as_str());
     let mut action_buttons: Vec<Element<'a, Message>> = vec![
-        button(text("Copy Path").size(11))
-            .padding([3, 8])
-            .style(theme::subtle_button_style)
-            .on_press(Message::CopyText {
-                label: "file path".to_string(),
-                value: file.path.clone(),
-            })
-            .into(),
+        button(
+            text(if path_copied { "Copied" } else { "Copy Path" })
+                .size(11)
+                .color(if path_copied {
+                    theme::palette().color_open
+                } else {
+                    theme::palette().text_primary
+                }),
+        )
+        .padding([3, 8])
+        .style(theme::subtle_button_style)
+        .on_press(Message::CopyText {
+            key: path_copy_key,
+            value: file.path.clone(),
+        })
+        .into(),
     ];
 
     if let Some(patch) = &file.patch {
+        let diff_copy_key = format!("file-diff-{}", file.path);
+        let diff_copied = copied_key == Some(diff_copy_key.as_str());
         action_buttons.push(
-            button(text("Copy Diff").size(11))
-                .padding([3, 8])
-                .style(theme::subtle_button_style)
-                .on_press(Message::CopyText {
-                    label: "diff patch".to_string(),
-                    value: patch.clone(),
-                })
-                .into(),
+            button(
+                text(if diff_copied { "Copied" } else { "Copy Diff" })
+                    .size(11)
+                    .color(if diff_copied {
+                        theme::palette().color_open
+                    } else {
+                        theme::palette().text_primary
+                    }),
+            )
+            .padding([3, 8])
+            .style(theme::subtle_button_style)
+            .on_press(Message::CopyText {
+                key: diff_copy_key,
+                value: patch.clone(),
+            })
+            .into(),
         );
     }
 

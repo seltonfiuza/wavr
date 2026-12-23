@@ -7,7 +7,9 @@ use crate::ui::theme;
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = theme::palette();
     let is_loading = match app.active_section {
-        SidebarSection::Repositories => matches!(app.status, LoadStatus::Loading),
+        SidebarSection::Repositories | SidebarSection::Agent => {
+            matches!(app.status, LoadStatus::Loading)
+        }
         SidebarSection::NeedReview => matches!(app.watch_status, LoadStatus::Loading),
     };
 
@@ -95,6 +97,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
         SidebarSection::NeedReview => {
             (!is_loading && !app.watched_repos.is_empty()).then_some(Message::PollWatchedRepos)
+        }
+        SidebarSection::Agent => {
+            (!app.username_input.trim().is_empty()).then_some(Message::FetchPrs)
         }
     };
 

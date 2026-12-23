@@ -315,7 +315,7 @@ pub fn filter_prs<'a>(
     prs.iter()
         .filter(|pr| {
             if let Some(repo) = selected_repo
-                && &pr.repo != repo
+                && !pr.repo.as_str().eq_ignore_ascii_case(repo.as_str())
             {
                 return false;
             }

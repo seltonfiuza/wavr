@@ -136,6 +136,70 @@ impl fmt::Display for PollInterval {
     }
 }
 
+pub const DEFAULT_AGENT_PROMPT: &str = "Review PR {repo}#{number}: {title} ({url}). Branch {branch} -> {base}. Focus on bugs, edge cases, security issues, and missing tests.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl AgentConfig {
+    pub const PRESETS: &'static [(&'static str, &'static str)] = &[
+        ("Claude Code", "claude -p {prompt}"),
+        ("Agy", "agy {prompt}"),
+        ("OMP", "omp {prompt}"),
+        ("Cursor", "cursor-agent -p {prompt}"),
+        ("Pi", "pi -p {prompt}"),
+        ("Codex", "codex exec {prompt}"),
+    ];
+
+    pub fn make_id(name: &str) -> String {
+        let slug: String = name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        slug.trim_matches('-').to_string()
+    }
+
+    pub fn new(name: &str, command: &str, working_dir: &str, model: &str) -> Result<Self, String> {
+        let clean_name = name.trim();
+        let clean_cmd = command.trim();
+        if clean_name.is_empty() {
+            return Err("Please enter an agent name (e.g. Claude Code, omp, agy).".to_string());
+        }
+        if clean_cmd.is_empty() {
+            return Err("Please enter the CLI command to launch this agent.".to_string());
+        }
+        let id = Self::make_id(clean_name);
+        if id.is_empty() {
+            return Err("Agent name must include letters or numbers.".to_string());
+        }
+        let dir = working_dir.trim();
+        let clean_model = model.trim();
+        Ok(Self {
+            id,
+            name: clean_name.to_string(),
+            command: clean_cmd.to_string(),
+            working_dir: (!dir.is_empty()).then(|| dir.to_string()),
+            model: (!clean_model.is_empty()).then(|| clean_model.to_string()),
+        })
+    }
+}
+
+impl fmt::Display for AgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -200,6 +264,10 @@ fn default_poll_seconds() -> u64 {
     60
 }
 
+fn default_agent_prompt() -> String {
+    DEFAULT_AGENT_PROMPT.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub last_username: Option<String>,
@@ -217,6 +285,8 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub watched_repos: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub starred_repos: HashMap<String, Vec<String>>,
     #[serde(default = "default_true")]
     pub notify_on_new_pr: bool,
     #[serde(default)]
@@ -230,6 +300,12 @@ pub struct AppConfig {
     pub default_merge_method: MergeMethod,
     #[serde(default = "default_true")]
     pub sidebar_visible: bool,
+
+    #[serde(default)]
+    pub agents: Vec<AgentConfig>,
+    pub default_agent_id: Option<String>,
+    #[serde(default = "default_agent_prompt")]
+    pub agent_prompt_template: String,
 }
 
 impl Default for AppConfig {
@@ -244,12 +320,16 @@ impl Default for AppConfig {
             sessions: Vec::new(),
             active_session_id: None,
             watched_repos: HashMap::new(),
+            starred_repos: HashMap::new(),
             notify_on_new_pr: true,
             watch_exclude_drafts: false,
             watch_poll_seconds: default_poll_seconds(),
             theme: ThemePreset::default(),
             default_merge_method: MergeMethod::default(),
             sidebar_visible: true,
+            agents: Vec::new(),
+            default_agent_id: None,
+            agent_prompt_template: default_agent_prompt(),
         }
     }
 }
@@ -317,6 +397,13 @@ impl AppConfig {
             .unwrap_or_default()
     }
 
+    pub fn starred_repos_for_server(&self, server: &GitHubServer) -> Vec<RepoId> {
+        self.starred_repos
+            .get(&server.base_url)
+            .map(|list| list.iter().cloned().map(RepoId::new).collect())
+            .unwrap_or_default()
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let Some(path) = config_file_path() else {
             return Err("Could not determine config directory".to_string());
@@ -371,5 +458,16 @@ mod tests {
         assert_eq!(PollInterval::from_seconds(60), PollInterval::Sec60);
         assert_eq!(PollInterval::from_seconds(120), PollInterval::Sec120);
         assert_eq!(PollInterval::from_seconds(300), PollInterval::Sec300);
+    }
+
+    #[test]
+    fn validates_and_creates_agent_config() {
+        let agent =
+            AgentConfig::new("Claude Code", "claude {prompt}", "  ~/work  ", " sonnet ").unwrap();
+        assert_eq!(agent.id, "claude-code");
+        assert_eq!(agent.working_dir.as_deref(), Some("~/work"));
+        assert_eq!(agent.model.as_deref(), Some("sonnet"));
+        assert!(AgentConfig::new("", "claude", "", "").is_err());
+        assert!(AgentConfig::new("omp", "   ", "", "").is_err());
     }
 }

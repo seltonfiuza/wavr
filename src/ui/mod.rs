@@ -1,3 +1,4 @@
+pub mod agent_view;
 pub mod auth_view;
 pub mod need_review;
 pub mod pr_detail;
