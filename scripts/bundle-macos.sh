@@ -7,6 +7,46 @@ BIN_NAME="wavr"
 BUNDLE_ID="dev.wavr.app"
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' "$ROOT_DIR/Cargo.toml")"
 
+INSTALL=false
+TARGET=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install)
+            INSTALL=true
+            shift
+            ;;
+        --target)
+            TARGET="${2:?Missing argument for --target}"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--target <rust-triple>] [--install]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+ARCH_SUFFIX=""
+if [[ -n "$TARGET" ]]; then
+    case "$TARGET" in
+        aarch64-apple-darwin) ARCH_SUFFIX="arm64" ;;
+        x86_64-apple-darwin)  ARCH_SUFFIX="x86_64" ;;
+        *)                    ARCH_SUFFIX="$TARGET" ;;
+    esac
+else
+    HOST_ARCH="$(uname -m)"
+    if [[ "$HOST_ARCH" == "arm64" ]]; then
+        ARCH_SUFFIX="arm64"
+    else
+        ARCH_SUFFIX="$HOST_ARCH"
+    fi
+fi
+
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -16,15 +56,25 @@ ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
 SOURCE_ICON="$ROOT_DIR/assets/wavr-icon.png"
 MASKED_PNG="$DIST_DIR/icon_masked_1024.png"
 
-INSTALL_FLAG="${1:-}"
-
-echo "==> Building optimized release binary ($BIN_NAME v$VERSION)..."
 cd "$ROOT_DIR"
-cargo build --release
+
+CARGO_ARGS=(build --release)
+if [[ -f "$ROOT_DIR/Cargo.lock" ]]; then
+    CARGO_ARGS+=(--locked)
+fi
+if [[ -n "$TARGET" ]]; then
+    CARGO_ARGS+=(--target "$TARGET")
+    BINARY_PATH="$ROOT_DIR/target/$TARGET/release/$BIN_NAME"
+else
+    BINARY_PATH="$ROOT_DIR/target/release/$BIN_NAME"
+fi
+
+echo "==> Building optimized release binary ($BIN_NAME v$VERSION · $ARCH_SUFFIX)..."
+cargo "${CARGO_ARGS[@]}"
 
 echo "==> Generating macOS app icon for ${APP_NAME}..."
 mkdir -p "$DIST_DIR"
-rm -rf "$ICONSET_DIR" "$APP_BUNDLE" "$DIST_DIR/ggui.app"
+rm -rf "$ICONSET_DIR" "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ICONSET_DIR"
 
 if [[ ! -f "$SOURCE_ICON" ]]; then
@@ -32,7 +82,6 @@ if [[ ! -f "$SOURCE_ICON" ]]; then
     exit 1
 fi
 
-# Normalize source icon to 1024x1024 RGBA PNG first via sips, then apply Apple HIG macOS squircle mask
 TMP_RESIZED="$DIST_DIR/icon_src_1024.png"
 sips -s format png -z 1024 1024 "$SOURCE_ICON" --out "$TMP_RESIZED" >/dev/null
 
@@ -100,7 +149,6 @@ def read_png_rgba(path):
 
 w, h, bpp, pixels = read_png_rgba(src_path)
 
-# Apply Apple HIG macOS icon inset (~82% canvas) + smooth continuous squircle mask
 out_rows = []
 inset = 0.085
 scale = 1.0 - 2.0 * inset
@@ -158,7 +206,6 @@ for size in 16 32 128 256 512; do
     sips -z "$double" "$double" "$MASKED_PNG" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
 done
 
-# Pack standard macOS .icns container directly from the generated PNGs
 python3 - "$ICONSET_DIR" "$RESOURCES_DIR/AppIcon.icns" <<'PYEOF'
 import os, struct, sys
 
@@ -192,7 +239,7 @@ PYEOF
 rm -rf "$ICONSET_DIR" "$TMP_RESIZED" "$MASKED_PNG"
 
 echo "==> Assembling ${APP_BUNDLE}..."
-cp "$ROOT_DIR/target/release/$BIN_NAME" "$MACOS_DIR/$BIN_NAME"
+cp "$BINARY_PATH" "$MACOS_DIR/$BIN_NAME"
 chmod +x "$MACOS_DIR/$BIN_NAME"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -231,10 +278,10 @@ EOF
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}.dmg"
-ZIP_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macos.zip"
+DMG_PATH="$DIST_DIR/${APP_NAME}-v${VERSION}-macos-${ARCH_SUFFIX}.dmg"
+ZIP_PATH="$DIST_DIR/${APP_NAME}-v${VERSION}-macos-${ARCH_SUFFIX}.zip"
 DMG_STAGE="$DIST_DIR/dmg_stage"
-rm -rf "$DMG_STAGE" "$DMG_PATH" "$ZIP_PATH" "$DIST_DIR/ggui-"*.zip "$DIST_DIR/ggui-"*.dmg
+rm -rf "$DMG_STAGE" "$DMG_PATH" "$ZIP_PATH"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_BUNDLE" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
@@ -257,9 +304,9 @@ echo "  Zip archive: $ZIP_PATH"
 if [[ "$DMG_READY" == "yes" ]]; then
     echo "  Installer:   $DMG_PATH"
 fi
-echo "  CLI binary:  $ROOT_DIR/target/release/$BIN_NAME"
+echo "  CLI binary:  $BINARY_PATH"
 
-if [[ "$INSTALL_FLAG" == "--install" ]]; then
+if [[ "$INSTALL" == "true" ]]; then
     echo "==> Installing to /Applications/${APP_NAME}.app..."
     rm -rf "/Applications/${APP_NAME}.app"
     cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"

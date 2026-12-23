@@ -133,7 +133,9 @@ pub fn normalize_repo_input(raw: &str) -> Result<RepoId, String> {
     };
 
     if !valid_part(owner) || !valid_part(repo) {
-        return Err(format!("Invalid repository name '{clean}'. Expected owner/repo."));
+        return Err(format!(
+            "Invalid repository name '{clean}'. Expected owner/repo."
+        ));
     }
 
     Ok(RepoId::new(format!("{owner}/{repo}")))
@@ -290,9 +292,7 @@ pub fn filter_repos<'a>(repos: &'a [RepoSummary], repo_search: &str) -> Vec<&'a 
     }
     let mut scored: Vec<(i32, &'a RepoSummary)> = repos
         .iter()
-        .filter_map(|entry| {
-            fuzzy_match_score(repo_search, entry.repo.as_str()).map(|s| (s, entry))
-        })
+        .filter_map(|entry| fuzzy_match_score(repo_search, entry.repo.as_str()).map(|s| (s, entry)))
         .collect();
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)

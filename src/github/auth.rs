@@ -77,11 +77,7 @@ async fn token_from_gh_cli(server: &GitHubServer) -> Option<String> {
 fn resolve_gh_binary() -> std::path::PathBuf {
     use std::path::PathBuf;
 
-    let candidates = [
-        "/opt/homebrew/bin/gh",
-        "/usr/local/bin/gh",
-        "/usr/bin/gh",
-    ];
+    let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
     for candidate in candidates {
         let path = PathBuf::from(candidate);
         if path.is_file() {

@@ -113,9 +113,9 @@ impl GitHubGraphQlClient {
     }
 
     pub async fn fetch_accessible_repos(&self) -> Result<Vec<RepoId>, ApiError> {
-        let (data, _warnings): (ViewerReposData, Vec<String>) =
-            self.execute(FETCH_ACCESSIBLE_REPOS_QUERY, EmptyVars {})
-                .await?;
+        let (data, _warnings): (ViewerReposData, Vec<String>) = self
+            .execute(FETCH_ACCESSIBLE_REPOS_QUERY, EmptyVars {})
+            .await?;
 
         let mut seen = HashSet::new();
         let mut repos = Vec::new();
@@ -222,11 +222,8 @@ impl GitHubGraphQlClient {
     ) -> Result<(), ApiError> {
         let (_data, errors): (serde_json::Value, Vec<String>) = match action {
             PrAction::Approve => {
-                self.execute(
-                    APPROVE_PR_MUTATION,
-                    PrIdVars { pull_request_id },
-                )
-                .await?
+                self.execute(APPROVE_PR_MUTATION, PrIdVars { pull_request_id })
+                    .await?
             }
             PrAction::Merge(method) => {
                 self.execute(
@@ -239,32 +236,20 @@ impl GitHubGraphQlClient {
                 .await?
             }
             PrAction::Close => {
-                self.execute(
-                    CLOSE_PR_MUTATION,
-                    PrIdVars { pull_request_id },
-                )
-                .await?
+                self.execute(CLOSE_PR_MUTATION, PrIdVars { pull_request_id })
+                    .await?
             }
             PrAction::Reopen => {
-                self.execute(
-                    REOPEN_PR_MUTATION,
-                    PrIdVars { pull_request_id },
-                )
-                .await?
+                self.execute(REOPEN_PR_MUTATION, PrIdVars { pull_request_id })
+                    .await?
             }
             PrAction::MarkReady => {
-                self.execute(
-                    MARK_PR_READY_MUTATION,
-                    PrIdVars { pull_request_id },
-                )
-                .await?
+                self.execute(MARK_PR_READY_MUTATION, PrIdVars { pull_request_id })
+                    .await?
             }
             PrAction::ConvertToDraft => {
-                self.execute(
-                    CONVERT_PR_TO_DRAFT_MUTATION,
-                    PrIdVars { pull_request_id },
-                )
-                .await?
+                self.execute(CONVERT_PR_TO_DRAFT_MUTATION, PrIdVars { pull_request_id })
+                    .await?
             }
         };
 
@@ -389,8 +374,8 @@ fn check_http_status(
     }
     if status == 403 {
         let msg = extract_error_message(body);
-        let is_rate_limited = rate_limit_remaining == Some("0")
-            || msg.to_ascii_lowercase().contains("rate limit");
+        let is_rate_limited =
+            rate_limit_remaining == Some("0") || msg.to_ascii_lowercase().contains("rate limit");
         return Err(if is_rate_limited {
             ApiError::RateLimited(msg)
         } else {

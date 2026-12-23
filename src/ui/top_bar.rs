@@ -20,12 +20,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .style(theme::ghost_button_style)
     .on_press(Message::ToggleSidebar);
 
-    let mut bar = row![
-        sidebar_btn,
-        text("wavr").size(16).color(p.color_accent),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let mut bar = row![sidebar_btn, text("wavr").size(16).color(p.color_accent),]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     // Primary context switcher: Session (user + server)
     if !app.sessions.is_empty() {

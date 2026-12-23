@@ -996,11 +996,17 @@ mod tests {
         let black = parse_hex_color("000000").unwrap();
         let lifted = ensure_readable(black, false);
         let dark_lum = 0.2126 * lifted.r + 0.7152 * lifted.g + 0.0722 * lifted.b;
-        assert!(dark_lum >= 0.44, "expected readable dark-mode luminance, got {dark_lum}");
+        assert!(
+            dark_lum >= 0.44,
+            "expected readable dark-mode luminance, got {dark_lum}"
+        );
 
         let white = parse_hex_color("ffffff").unwrap();
         let darkened = ensure_readable(white, true);
         let light_lum = 0.2126 * darkened.r + 0.7152 * darkened.g + 0.0722 * darkened.b;
-        assert!(light_lum <= 0.46, "expected readable light-mode luminance, got {light_lum}");
+        assert!(
+            light_lum <= 0.46,
+            "expected readable light-mode luminance, got {light_lum}"
+        );
     }
 }

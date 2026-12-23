@@ -195,7 +195,10 @@ mod tests {
         );
 
         let local_gql = GitHubServer::from_input("Mock", "http://127.0.0.1:4000/graphql").unwrap();
-        assert_eq!(local_gql.graphql_endpoint(), "http://127.0.0.1:4000/graphql");
+        assert_eq!(
+            local_gql.graphql_endpoint(),
+            "http://127.0.0.1:4000/graphql"
+        );
     }
 
     #[test]

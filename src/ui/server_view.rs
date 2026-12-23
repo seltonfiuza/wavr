@@ -81,15 +81,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
 
         server_list = server_list.push(
-            container(
-                row![info, actions]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-            )
-            .padding([10, 12])
-            .width(Length::Fill)
-            .clip(true)
-            .style(theme::card_style(is_active)),
+            container(row![info, actions].spacing(10).align_y(Alignment::Center))
+                .padding([10, 12])
+                .width(Length::Fill)
+                .clip(true)
+                .style(theme::card_style(is_active)),
         );
     }
 

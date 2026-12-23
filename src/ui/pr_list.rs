@@ -40,7 +40,9 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
             .color(theme::palette().text_primary)
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        text(count_label).size(12).color(theme::palette().text_muted),
+        text(count_label)
+            .size(12)
+            .color(theme::palette().text_muted),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -113,12 +115,9 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
                 ))
                 .size(14)
                 .color(theme::palette().text_primary),
-                text(format!(
-                    "Querying {} · {}",
-                    app.scope, app.state_filter
-                ))
-                .size(12)
-                .color(theme::palette().text_muted),
+                text(format!("Querying {} · {}", app.scope, app.state_filter))
+                    .size(12)
+                    .color(theme::palette().text_muted),
             ]
             .spacing(6),
         )
@@ -195,13 +194,8 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
             for pr in visible_prs {
                 let is_opened = opened_key == Some(&pr.key);
                 let is_highlighted = highlighted_key == Some(&pr.key);
-                list_col = list_col.push(pr_card(
-                    pr,
-                    is_opened,
-                    is_highlighted,
-                    show_repo_name,
-                    now,
-                ));
+                list_col =
+                    list_col.push(pr_card(pr, is_opened, is_highlighted, show_repo_name, now));
             }
 
             if app.has_next_page {
@@ -350,10 +344,7 @@ fn pr_card<'a>(
             .into(),
     );
 
-    let meta_row = row(badges)
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap();
+    let meta_row = row(badges).spacing(6).align_y(Alignment::Center).wrap();
 
     let mut card_col = column![top_row, meta_row].spacing(7).width(Length::Fill);
 
@@ -363,7 +354,8 @@ fn pr_card<'a>(
             .iter()
             .take(MAX_CARD_LABELS)
             .map(|label| {
-                let color = theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
+                let color =
+                    theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
                 container(text(&label.name).size(10.5))
                     .padding([1, 7])
                     .style(theme::pill_style(color))
@@ -380,12 +372,7 @@ fn pr_card<'a>(
             );
         }
 
-        card_col = card_col.push(
-            row(label_els)
-                .spacing(5)
-                .align_y(Alignment::Center)
-                .wrap(),
-        );
+        card_col = card_col.push(row(label_els).spacing(5).align_y(Alignment::Center).wrap());
     }
 
     button(card_col)

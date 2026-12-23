@@ -28,11 +28,18 @@ pub fn view<'a>(
     let url_for_actions = summary.map(|s| s.url.clone());
 
     let mut toolbar_actions: Vec<Element<'a, Message>> = vec![
-        button(text(if opened.loading { "Refreshing..." } else { "Refresh" }).size(11.5))
-            .padding([4, 9])
-            .style(theme::subtle_button_style)
-            .on_press_maybe((!opened.loading).then_some(Message::RefreshOpenedPr))
-            .into(),
+        button(
+            text(if opened.loading {
+                "Refreshing..."
+            } else {
+                "Refresh"
+            })
+            .size(11.5),
+        )
+        .padding([4, 9])
+        .style(theme::subtle_button_style)
+        .on_press_maybe((!opened.loading).then_some(Message::RefreshOpenedPr))
+        .into(),
     ];
 
     if let Some(url) = url_for_actions {
@@ -204,7 +211,8 @@ pub fn view<'a>(
         }
 
         for label in &s.labels {
-            let color = theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
+            let color =
+                theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
             badges.push(
                 container(text(&label.name).size(11))
                     .padding([2, 8])
@@ -250,7 +258,10 @@ pub fn view<'a>(
     };
 
     let files_label = match (&opened.detail, summary) {
-        (Some(detail), _) => format!("Files ({})", detail.summary.changed_files.max(detail.files.len() as u64)),
+        (Some(detail), _) => format!(
+            "Files ({})",
+            detail.summary.changed_files.max(detail.files.len() as u64)
+        ),
         (None, Some(s)) => format!("Files ({})", s.changed_files),
         (None, None) => "Files".to_string(),
     };
@@ -314,9 +325,13 @@ pub fn view<'a>(
             DetailTab::Files => files_tab(opened, detail),
         }
     } else {
-        container(text("No details loaded.").size(13).color(theme::palette().text_muted))
-            .padding(20)
-            .into()
+        container(
+            text("No details loaded.")
+                .size(13)
+                .color(theme::palette().text_muted),
+        )
+        .padding(20)
+        .into()
     };
 
     let mut layout = column![
@@ -584,7 +599,9 @@ fn overview_tab<'a>(
 
     col = col.push(
         column![
-            text("DESCRIPTION").size(11).color(theme::palette().text_muted),
+            text("DESCRIPTION")
+                .size(11)
+                .color(theme::palette().text_muted),
             container(desc_section)
                 .padding(12)
                 .width(Length::Fill)
@@ -756,10 +773,15 @@ fn checks_tab<'a>(detail: &'a PullRequestDetail) -> Element<'a, Message> {
         );
     }
 
-    let mut col = column![row(summary_pills).spacing(6).align_y(Alignment::Center).wrap()]
-        .spacing(6)
-        .width(Length::Fill)
-        .padding(theme::scroll_padding());
+    let mut col = column![
+        row(summary_pills)
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap()
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .padding(theme::scroll_padding());
 
     for check in &detail.checks {
         let color = if check.is_passing() {
@@ -804,10 +826,7 @@ fn checks_tab<'a>(detail: &'a PullRequestDetail) -> Element<'a, Message> {
     col.into()
 }
 
-fn files_tab<'a>(
-    opened: &'a OpenedPrState,
-    detail: &'a PullRequestDetail,
-) -> Element<'a, Message> {
+fn files_tab<'a>(opened: &'a OpenedPrState, detail: &'a PullRequestDetail) -> Element<'a, Message> {
     if detail.files.is_empty() {
         return container(
             text("No changed files returned.")
@@ -865,7 +884,10 @@ fn files_tab<'a>(
             button(text("Expand All").size(11.5))
                 .padding([4, 9])
                 .style(theme::subtle_button_style)
-                .on_press_maybe((!all_expanded && !matching_files.is_empty()).then_some(Message::ExpandAllFiles)),
+                .on_press_maybe(
+                    (!all_expanded && !matching_files.is_empty())
+                        .then_some(Message::ExpandAllFiles),
+                ),
         )
         .push(
             button(text("Collapse All").size(11.5))
@@ -896,7 +918,9 @@ fn files_tab<'a>(
 
     let mut col = column![
         filter_row,
-        text(summary_text).size(11.5).color(theme::palette().text_muted),
+        text(summary_text)
+            .size(11.5)
+            .color(theme::palette().text_muted),
     ]
     .spacing(7)
     .width(Length::Fill)
@@ -951,7 +975,9 @@ fn files_tab<'a>(
 
         let path_el: Element<'a, Message> = match file.path.rsplit_once('/') {
             Some((dir, name)) => rich_text::<(), Message, _, _>([
-                span(format!("{dir}/")).size(12.5).color(theme::palette().text_muted),
+                span(format!("{dir}/"))
+                    .size(12.5)
+                    .color(theme::palette().text_muted),
                 span(name).size(13).color(theme::palette().text_primary),
             ])
             .wrapping(text::Wrapping::WordOrGlyph)
@@ -966,13 +992,11 @@ fn files_tab<'a>(
         };
 
         let header_row = row![
-            text(chevron)
-                .size(12)
-                .color(if is_expanded {
-                    theme::palette().color_accent
-                } else {
-                    theme::palette().text_muted
-                }),
+            text(chevron).size(12).color(if is_expanded {
+                theme::palette().color_accent
+            } else {
+                theme::palette().text_muted
+            }),
             container(text(badge).size(10.5))
                 .padding([1, 6])
                 .style(theme::pill_style(color)),
@@ -999,11 +1023,7 @@ fn files_tab<'a>(
             continue;
         }
 
-        let diff_lines = opened
-            .file_diffs
-            .get(idx)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let diff_lines = opened.file_diffs.get(idx).map(Vec::as_slice).unwrap_or(&[]);
 
         let diff_panel = file_diff_view(
             file,
@@ -1154,12 +1174,26 @@ fn render_diff_line<'a>(line: &'a DiffLine) -> Element<'a, Message> {
         .unwrap_or_else(|| "    ".to_string());
 
     let (sign, sign_color, code_color) = match line.kind {
-        DiffLineKind::Addition => ("+", theme::palette().color_open, theme::palette().diff_add_text),
-        DiffLineKind::Deletion => ("-", theme::palette().color_closed, theme::palette().diff_del_text),
-        DiffLineKind::Meta => (" ", theme::palette().text_muted, theme::palette().text_muted),
-        DiffLineKind::Context | DiffLineKind::HunkHeader => {
-            (" ", theme::palette().text_disabled, theme::palette().text_secondary)
-        }
+        DiffLineKind::Addition => (
+            "+",
+            theme::palette().color_open,
+            theme::palette().diff_add_text,
+        ),
+        DiffLineKind::Deletion => (
+            "-",
+            theme::palette().color_closed,
+            theme::palette().diff_del_text,
+        ),
+        DiffLineKind::Meta => (
+            " ",
+            theme::palette().text_muted,
+            theme::palette().text_muted,
+        ),
+        DiffLineKind::Context | DiffLineKind::HunkHeader => (
+            " ",
+            theme::palette().text_disabled,
+            theme::palette().text_secondary,
+        ),
     };
 
     let code_text = if line.content.is_empty() {

@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::process::Command;
 
 use crate::domain::pr::PullRequestSummary;
@@ -91,11 +92,7 @@ pub async fn notify_new_prs(new_prs: Vec<PullRequestSummary>) -> Result<(), Stri
         let first = &new_prs[0];
         let title = format!("{count} New PRs Need Review");
         let subtitle = format!("Latest: {} #{}", first.repo.as_str(), first.number);
-        let body = format!(
-            "{} (+{} more in watched repos)",
-            first.title,
-            count - 1
-        );
+        let body = format!("{} (+{} more in watched repos)", first.title, count - 1);
         send_notification(title, subtitle, body).await
     }
 }

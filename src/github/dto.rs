@@ -329,7 +329,10 @@ fn map_search_node(node: SearchNodeDto) -> Option<PullRequestSummary> {
         additions: node.additions,
         deletions: node.deletions,
         changed_files: node.changed_files,
-        review_decision: node.review_decision.as_deref().and_then(parse_review_decision),
+        review_decision: node
+            .review_decision
+            .as_deref()
+            .and_then(parse_review_decision),
         check_state,
         labels,
         created_at,
@@ -346,9 +349,7 @@ pub fn map_pr_detail(dto: PullRequestDetailDto) -> Option<PullRequestDetail> {
         .and_then(|c| c.nodes.into_iter().flatten().last())
         .and_then(|n| n.commit.status_check_rollup);
 
-    let check_state = rollup
-        .as_ref()
-        .and_then(|r| parse_check_state(&r.state));
+    let check_state = rollup.as_ref().and_then(|r| parse_check_state(&r.state));
 
     let checks = rollup
         .and_then(|r| r.contexts)
@@ -379,7 +380,10 @@ pub fn map_pr_detail(dto: PullRequestDetailDto) -> Option<PullRequestDetail> {
         additions: dto.additions,
         deletions: dto.deletions,
         changed_files: dto.changed_files,
-        review_decision: dto.review_decision.as_deref().and_then(parse_review_decision),
+        review_decision: dto
+            .review_decision
+            .as_deref()
+            .and_then(parse_review_decision),
         check_state,
         labels: map_labels(dto.labels),
         created_at: dto.created_at,

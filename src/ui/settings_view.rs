@@ -384,9 +384,13 @@ fn theme_card<'a>(preset: ThemePreset, is_active: bool) -> Element<'a, Message> 
 }
 
 fn swatch<'a>(color: iced::Color) -> Element<'a, Message> {
-    container(Space::new().width(Length::Fixed(18.0)).height(Length::Fixed(12.0)))
-        .style(theme::swatch_style(color))
-        .into()
+    container(
+        Space::new()
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(12.0)),
+    )
+    .style(theme::swatch_style(color))
+    .into()
 }
 
 fn setting_row<'a>(

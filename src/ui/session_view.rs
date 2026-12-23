@@ -23,7 +23,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let mut current_bar = row![
         column![
-            text("Current Workspace").size(11.5).color(theme::palette().text_muted),
+            text("Current Workspace")
+                .size(11.5)
+                .color(theme::palette().text_muted),
             text(if current_user.is_empty() {
                 format!("No username · {}", app.active_server.name)
             } else {
@@ -134,15 +136,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             );
 
             session_list = session_list.push(
-                container(
-                    row![info, actions]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                )
-                .padding([10, 12])
-                .width(Length::Fill)
-                .clip(true)
-                .style(theme::card_style(is_active)),
+                container(row![info, actions].spacing(10).align_y(Alignment::Center))
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(theme::card_style(is_active)),
             );
         }
     }
@@ -158,13 +156,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .menu_style(theme::menu_style)
     .width(Length::Fixed(200.0));
 
-    let username_input = text_input("GitHub username (e.g. octocat)", &app.session_username_input)
-        .on_input(Message::SessionUsernameChanged)
-        .on_submit(Message::AddSession)
-        .padding([8, 12])
-        .size(13)
-        .style(theme::input_style)
-        .width(Length::Fill);
+    let username_input = text_input(
+        "GitHub username (e.g. octocat)",
+        &app.session_username_input,
+    )
+    .on_input(Message::SessionUsernameChanged)
+    .on_submit(Message::AddSession)
+    .padding([8, 12])
+    .size(13)
+    .style(theme::input_style)
+    .width(Length::Fill);
 
     let label_input = text_input(
         "Session label (optional, e.g. Work or Open Source)",
@@ -192,7 +193,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .on_press_maybe(can_add.then_some(Message::AddSession));
 
     let mut form = column![
-        text("Create Session").size(15).color(theme::palette().text_primary),
+        text("Create Session")
+            .size(15)
+            .color(theme::palette().text_primary),
         row![server_picker, username_input]
             .spacing(8)
             .align_y(Alignment::Center),

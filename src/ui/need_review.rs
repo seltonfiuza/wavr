@@ -82,18 +82,27 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
     }
 
     header_actions.push(
-        button(text(if is_loading { "Checking..." } else { "Check Now" }).size(11.5))
-            .padding([5, 11])
-            .style(theme::open_button_style(false))
-            .on_press_maybe(
-                (!is_loading && !app.watched_repos.is_empty()).then_some(Message::PollWatchedRepos),
-            )
-            .into(),
+        button(
+            text(if is_loading {
+                "Checking..."
+            } else {
+                "Check Now"
+            })
+            .size(11.5),
+        )
+        .padding([5, 11])
+        .style(theme::open_button_style(false))
+        .on_press_maybe(
+            (!is_loading && !app.watched_repos.is_empty()).then_some(Message::PollWatchedRepos),
+        )
+        .into(),
     );
 
     let header = row![
         column![
-            text("Need Review").size(16).color(theme::palette().text_primary),
+            text("Need Review")
+                .size(16)
+                .color(theme::palette().text_primary),
             text(status_subtitle)
                 .size(11.5)
                 .color(theme::palette().text_muted)
@@ -137,8 +146,8 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
     let query_trimmed = app.watch_repo_input.trim();
     let explicit_repo = normalize_repo_input(query_trimmed).ok();
     let fuzzy_matches = app.fuzzy_watch_suggestions(6);
-    let can_submit = !query_trimmed.is_empty()
-        && (explicit_repo.is_some() || !fuzzy_matches.is_empty());
+    let can_submit =
+        !query_trimmed.is_empty() && (explicit_repo.is_some() || !fuzzy_matches.is_empty());
 
     add_repo_row = add_repo_row.push(
         button(text("Watch").size(12.5))
@@ -170,7 +179,9 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
                     span(format!("{owner}/"))
                         .size(12)
                         .color(theme::palette().text_muted),
-                    span(name.to_string()).size(12.5).color(theme::palette().text_primary),
+                    span(name.to_string())
+                        .size(12.5)
+                        .color(theme::palette().text_primary),
                 ])
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
@@ -184,11 +195,8 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
 
             let mut item_row = row![label_el].spacing(8).align_y(Alignment::Center);
             if is_top_enter {
-                item_row = item_row.push(
-                    text("Enter")
-                        .size(10.5)
-                        .color(theme::palette().text_muted),
-                );
+                item_row =
+                    item_row.push(text("Enter").size(10.5).color(theme::palette().text_muted));
             }
             item_row = item_row.push(
                 container(text("+ Watch").size(10.5))
@@ -577,16 +585,16 @@ fn watch_pr_card<'a>(
     );
 
     badges.push(
-        text(format!("· opened {}", format_relative_time(pr.created_at, now)))
-            .size(11.5)
-            .color(theme::palette().text_muted)
-            .into(),
+        text(format!(
+            "· opened {}",
+            format_relative_time(pr.created_at, now)
+        ))
+        .size(11.5)
+        .color(theme::palette().text_muted)
+        .into(),
     );
 
-    let meta_row = row(badges)
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap();
+    let meta_row = row(badges).spacing(6).align_y(Alignment::Center).wrap();
 
     let mut card_col = column![top_row, meta_row].spacing(7).width(Length::Fill);
 
@@ -596,7 +604,8 @@ fn watch_pr_card<'a>(
             .iter()
             .take(MAX_CARD_LABELS)
             .map(|label| {
-                let color = theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
+                let color =
+                    theme::parse_hex_color(&label.color).unwrap_or(theme::palette().color_accent);
                 container(text(&label.name).size(10.5))
                     .padding([1, 7])
                     .style(theme::pill_style(color))
@@ -613,12 +622,7 @@ fn watch_pr_card<'a>(
             );
         }
 
-        card_col = card_col.push(
-            row(label_els)
-                .spacing(5)
-                .align_y(Alignment::Center)
-                .wrap(),
-        );
+        card_col = card_col.push(row(label_els).spacing(5).align_y(Alignment::Center).wrap());
     }
 
     button(card_col)

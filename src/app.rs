@@ -19,7 +19,9 @@ use crate::domain::pr::{
 use crate::github::auth::{clear_keychain_token, resolve_auth, save_token_to_keychain};
 use crate::github::graphql::GitHubGraphQlClient;
 use crate::github::server::GitHubServer;
-use crate::github::{ApiError, AuthSource, PrListPage, RateLimitInfo, ResolvedAuth, WatchedPrsPage};
+use crate::github::{
+    ApiError, AuthSource, PrListPage, RateLimitInfo, ResolvedAuth, WatchedPrsPage,
+};
 use crate::notify;
 use crate::ui;
 
@@ -544,12 +546,10 @@ impl App {
     }
 
     pub fn current_user_login(&self) -> Option<&str> {
-        self.viewer_login
-            .as_deref()
-            .or_else(|| {
-                let trimmed = self.username_input.trim().trim_start_matches('@');
-                (!trimmed.is_empty()).then_some(trimmed)
-            })
+        self.viewer_login.as_deref().or_else(|| {
+            let trimmed = self.username_input.trim().trim_start_matches('@');
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
     }
 
     pub fn is_my_pr(&self, pr: &PullRequestSummary) -> bool {
@@ -955,10 +955,8 @@ impl App {
                         self.auth = Some(resolved);
                         self.show_auth_panel = false;
                         self.accessible_repos_loading = true;
-                        let mut tasks = vec![
-                            self.fetch_viewer_task(),
-                            self.fetch_accessible_repos_task(),
-                        ];
+                        let mut tasks =
+                            vec![self.fetch_viewer_task(), self.fetch_accessible_repos_task()];
                         if !self.username_input.trim().is_empty() {
                             tasks.push(self.start_fetch_prs(false));
                         }
@@ -1022,10 +1020,7 @@ impl App {
                 self.show_auth_panel = false;
                 self.accessible_repos_loading = true;
 
-                let mut tasks = vec![
-                    self.fetch_viewer_task(),
-                    self.fetch_accessible_repos_task(),
-                ];
+                let mut tasks = vec![self.fetch_viewer_task(), self.fetch_accessible_repos_task()];
                 if !self.username_input.trim().is_empty() {
                     tasks.push(self.start_fetch_prs(false));
                 }
@@ -1119,8 +1114,7 @@ impl App {
             }
             Message::SelectSidebarSection(section) => {
                 self.active_section = section;
-                let scroll_reset =
-                    operation::snap_to(pr_list_scroll_id(), RelativeOffset::START);
+                let scroll_reset = operation::snap_to(pr_list_scroll_id(), RelativeOffset::START);
                 if section == SidebarSection::NeedReview
                     && !self.watched_repos.is_empty()
                     && self.watch_last_checked.is_none()
@@ -1194,10 +1188,7 @@ impl App {
                 if self.active_section == SidebarSection::NeedReview
                     && !self.watched_repos.is_empty()
                 {
-                    Task::batch([
-                        self.start_fetch_prs(false),
-                        self.start_poll_watched_repos(),
-                    ])
+                    Task::batch([self.start_fetch_prs(false), self.start_poll_watched_repos()])
                 } else {
                     self.start_fetch_prs(false)
                 }
@@ -1496,15 +1487,10 @@ impl App {
                     return Task::none();
                 }
 
-                let scroll_reset =
-                    operation::snap_to(pr_detail_scroll_id(), RelativeOffset::START);
+                let scroll_reset = operation::snap_to(pr_detail_scroll_id(), RelativeOffset::START);
 
                 if let Some(cached) = self.detail_cache.get(&key).cloned() {
-                    let expanded = self
-                        .opened_pr
-                        .as_ref()
-                        .map(|o| o.expanded)
-                        .unwrap_or(false);
+                    let expanded = self.opened_pr.as_ref().map(|o| o.expanded).unwrap_or(false);
                     self.opened_pr = Some(OpenedPrState::from_detail(
                         cached,
                         DetailTab::Overview,
@@ -1918,12 +1904,9 @@ impl App {
                     iced::widget::text("wavr")
                         .size(22)
                         .color(ui::theme::palette().color_accent),
-                    iced::widget::text(format!(
-                        "Connecting to {}...",
-                        self.active_server.name
-                    ))
-                    .size(14)
-                    .color(ui::theme::palette().text_muted),
+                    iced::widget::text(format!("Connecting to {}...", self.active_server.name))
+                        .size(14)
+                        .color(ui::theme::palette().text_muted),
                 ]
                 .spacing(8)
                 .align_x(iced::Alignment::Center),
@@ -2309,7 +2292,9 @@ impl App {
         let fetch = Task::perform(
             async move {
                 let client = GitHubGraphQlClient::for_server(&server, token)?;
-                client.fetch_user_prs(&search_query, cursor.as_deref()).await
+                client
+                    .fetch_user_prs(&search_query, cursor.as_deref())
+                    .await
             },
             move |result| Message::PrsLoaded {
                 request_id,
@@ -2405,8 +2390,10 @@ impl App {
 
         let Some(pull_request_id) = pr_id else {
             if let Some(opened) = &mut self.opened_pr {
-                opened.action_error =
-                    Some("Pull request ID not loaded yet. Wait for details to finish loading.".to_string());
+                opened.action_error = Some(
+                    "Pull request ID not loaded yet. Wait for details to finish loading."
+                        .to_string(),
+                );
             }
             return Task::none();
         };
@@ -2439,7 +2426,10 @@ impl App {
             return;
         }
         if let Err(err) = open::that_detached(url) {
-            self.set_notice(NoticeKind::Warning, format!("Could not open browser: {err}"));
+            self.set_notice(
+                NoticeKind::Warning,
+                format!("Could not open browser: {err}"),
+            );
         }
     }
 

@@ -2,7 +2,14 @@
 name = "wavr"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Wavr — Native Rust GitHub Pull Request watcher and reviewer"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/seltonfiuza/wavr"
+homepage = "https://github.com/seltonfiuza/wavr"
+keywords = ["github", "pull-request", "code-review", "gui", "iced"]
+categories = ["development-tools", "gui"]
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
