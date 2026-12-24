@@ -8,6 +8,7 @@ use tokio::sync::broadcast;
 
 use crate::domain::pr::{PrKey, PullRequestSummary};
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationClickAction {
     OpenPr(PrKey),
@@ -29,6 +30,7 @@ fn emit_click(action: NotificationClickAction) {
 }
 
 /// Parse `"owner/repo#123"` stored in notification `userInfo` back into a `PrKey`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_pr_key_payload(raw: &str) -> Option<PrKey> {
     let trimmed = raw.trim();
     let (repo_part, num_str) = trimmed.rsplit_once('#')?;

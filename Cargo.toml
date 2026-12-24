@@ -7,7 +7,6 @@ description = "Wavr — Native Rust GitHub Pull Request watcher and reviewer"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/seltonfiuza/wavr"
-homepage = "https://github.com/seltonfiuza/wavr"
 keywords = ["github", "pull-request", "code-review", "gui", "iced"]
 categories = ["development-tools", "gui"]
 
