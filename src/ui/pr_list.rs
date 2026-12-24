@@ -34,6 +34,9 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
 
     let has_active_filter = app.selected_repo.is_some() || !app.search_query.trim().is_empty();
 
+    let auto_enabled = app.auto_refresh_interval.seconds().is_some();
+    let auto_btn_label = format!("Auto: {}", app.auto_refresh_interval.short_label());
+
     let mut header = row![
         text(heading_title)
             .size(15)
@@ -43,6 +46,14 @@ pub fn view<'a>(app: &'a App, visible_prs: Vec<&'a PullRequestSummary>) -> Eleme
         text(count_label)
             .size(12)
             .color(theme::palette().text_muted),
+        button(text(auto_btn_label).size(11.5).color(if auto_enabled {
+            theme::palette().color_open
+        } else {
+            theme::palette().text_muted
+        }),)
+        .padding([3, 8])
+        .style(theme::subtle_button_style)
+        .on_press(Message::CycleAutoRefreshInterval),
     ]
     .spacing(8)
     .align_y(Alignment::Center);

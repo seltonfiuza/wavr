@@ -4,7 +4,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Font, Length};
 
 use crate::app::{App, Message, NoticeKind};
-use crate::config::{AgentConfig, PollInterval, ThemePreset, config_file_path};
+use crate::config::{
+    AgentConfig, AutoRefreshInterval, PollInterval, ThemePreset, config_file_path,
+};
 use crate::domain::filter::{PrScope, StateFilter};
 use crate::domain::pr::MergeMethod;
 use crate::ui::theme;
@@ -274,6 +276,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .width(Length::Fill);
 
     // === Section 3: PR Defaults ===
+    let auto_refresh_picker = pick_list(
+        AutoRefreshInterval::ALL,
+        Some(app.auto_refresh_interval),
+        Message::AutoRefreshIntervalChanged,
+    )
+    .padding([6, 10])
+    .text_size(12.5)
+    .style(theme::pick_list_style)
+    .menu_style(theme::menu_style)
+    .width(Length::Fixed(160.0));
+
     let merge_picker = pick_list(
         MergeMethod::ALL,
         Some(app.default_merge_method),
@@ -305,6 +318,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let pr_defaults_card = container(
         column![
+            setting_row(
+                "Auto-refresh PR list",
+                "Automatically refresh your pull requests in the background",
+                auto_refresh_picker.into(),
+            ),
+            rule::horizontal(1).style(theme::rule_style),
             setting_row(
                 "Default merge method",
                 "Pre-selected strategy when confirming a PR merge",

@@ -136,6 +136,86 @@ impl fmt::Display for PollInterval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoRefreshInterval {
+    #[default]
+    Off,
+    Sec30,
+    Sec60,
+    Sec120,
+    Sec300,
+}
+
+impl AutoRefreshInterval {
+    pub const ALL: &'static [Self] = &[
+        Self::Off,
+        Self::Sec30,
+        Self::Sec60,
+        Self::Sec120,
+        Self::Sec300,
+    ];
+
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Sec30 => Some(30),
+            Self::Sec60 => Some(60),
+            Self::Sec120 => Some(120),
+            Self::Sec300 => Some(300),
+        }
+    }
+
+    pub fn stored_seconds(self) -> u64 {
+        self.seconds().unwrap_or(0)
+    }
+
+    pub fn from_seconds(secs: u64) -> Self {
+        match secs {
+            0 => Self::Off,
+            1..=45 => Self::Sec30,
+            46..=90 => Self::Sec60,
+            91..=210 => Self::Sec120,
+            _ => Self::Sec300,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Sec30 => "Every 30 seconds",
+            Self::Sec60 => "Every 60 seconds",
+            Self::Sec120 => "Every 2 minutes",
+            Self::Sec300 => "Every 5 minutes",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Sec30 => "30s",
+            Self::Sec60 => "60s",
+            Self::Sec120 => "2m",
+            Self::Sec300 => "5m",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Sec30,
+            Self::Sec30 => Self::Sec60,
+            Self::Sec60 => Self::Sec120,
+            Self::Sec120 => Self::Sec300,
+            Self::Sec300 => Self::Off,
+        }
+    }
+}
+
+impl fmt::Display for AutoRefreshInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 pub const DEFAULT_AGENT_PROMPT: &str = "Review PR {repo}#{number}: {title} ({url}). Branch {branch} -> {base}. Focus on bugs, edge cases, security issues, and missing tests.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +373,8 @@ pub struct AppConfig {
     pub watch_exclude_drafts: bool,
     #[serde(default = "default_poll_seconds")]
     pub watch_poll_seconds: u64,
+    #[serde(default)]
+    pub auto_refresh_seconds: u64,
 
     #[serde(default)]
     pub theme: ThemePreset,
@@ -324,6 +406,7 @@ impl Default for AppConfig {
             notify_on_new_pr: true,
             watch_exclude_drafts: false,
             watch_poll_seconds: default_poll_seconds(),
+            auto_refresh_seconds: 0,
             theme: ThemePreset::default(),
             default_merge_method: MergeMethod::default(),
             sidebar_visible: true,
@@ -458,6 +541,29 @@ mod tests {
         assert_eq!(PollInterval::from_seconds(60), PollInterval::Sec60);
         assert_eq!(PollInterval::from_seconds(120), PollInterval::Sec120);
         assert_eq!(PollInterval::from_seconds(300), PollInterval::Sec300);
+
+        assert_eq!(
+            AutoRefreshInterval::from_seconds(0),
+            AutoRefreshInterval::Off
+        );
+        assert_eq!(
+            AutoRefreshInterval::from_seconds(30),
+            AutoRefreshInterval::Sec30
+        );
+        assert_eq!(
+            AutoRefreshInterval::from_seconds(60),
+            AutoRefreshInterval::Sec60
+        );
+        assert_eq!(
+            AutoRefreshInterval::from_seconds(120),
+            AutoRefreshInterval::Sec120
+        );
+        assert_eq!(
+            AutoRefreshInterval::from_seconds(300),
+            AutoRefreshInterval::Sec300
+        );
+        assert_eq!(AutoRefreshInterval::Off.next(), AutoRefreshInterval::Sec30);
+        assert_eq!(AutoRefreshInterval::Sec300.next(), AutoRefreshInterval::Off);
     }
 
     #[test]

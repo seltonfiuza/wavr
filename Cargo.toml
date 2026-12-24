@@ -1,6 +1,6 @@
 [package]
 name = "wavr"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Wavr — Native Rust GitHub Pull Request watcher and reviewer"
@@ -26,7 +26,20 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 keyring = { version = "3", features = ["apple-native"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSRunningApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSDictionary", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3", features = [
+    "UNNotification",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSound",
+    "UNUserNotificationCenter",
+    "block2",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }

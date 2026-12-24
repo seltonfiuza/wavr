@@ -10,8 +10,8 @@ use iced::{Element, Event, Length, Subscription, Task, Theme, event, time};
 
 use crate::agent::{self, AgentStreamEvent, ModelChoice, ModelOverride};
 use crate::config::{
-    AgentConfig, AppConfig, DEFAULT_AGENT_PROMPT, PollInterval, Session, ThemePreset,
-    config_dir_path,
+    AgentConfig, AppConfig, AutoRefreshInterval, DEFAULT_AGENT_PROMPT, PollInterval, Session,
+    ThemePreset, config_dir_path,
 };
 use crate::domain::diff::{DiffLine, parse_unified_patch};
 use crate::domain::filter::{
@@ -27,7 +27,7 @@ use crate::github::server::GitHubServer;
 use crate::github::{
     ApiError, AuthSource, PrListPage, RateLimitInfo, ResolvedAuth, WatchedPrsPage,
 };
-use crate::notify;
+use crate::notify::{self, NotificationClickAction};
 use crate::ui;
 
 pub fn pr_list_scroll_id() -> Id {
@@ -336,6 +336,7 @@ pub struct App {
     pub show_settings_panel: bool,
     pub theme_preset: ThemePreset,
     pub default_merge_method: MergeMethod,
+    pub auto_refresh_interval: AutoRefreshInterval,
     pub watch_poll_interval: PollInterval,
 
     // Agents (in-app workspace & registration)
@@ -445,6 +446,9 @@ pub enum Message {
     ToggleSettingsPanel,
     ThemeChanged(ThemePreset),
     DefaultMergeMethodChanged(MergeMethod),
+    AutoRefreshIntervalChanged(AutoRefreshInterval),
+    CycleAutoRefreshInterval,
+    AutoRefreshTick,
     WatchPollIntervalChanged(PollInterval),
     SetSidebarVisible(bool),
     OpenConfigFolder,
@@ -577,6 +581,7 @@ pub enum Message {
         is_test: bool,
         result: Result<(), String>,
     },
+    NotificationClicked(NotificationClickAction),
 
     // Opened PR Detail & Diffs
     OpenPr(PrKey),
@@ -663,6 +668,7 @@ impl App {
         let watch_exclude_drafts = config.watch_exclude_drafts;
         let theme_preset = config.theme;
         let default_merge_method = config.default_merge_method;
+        let auto_refresh_interval = AutoRefreshInterval::from_seconds(config.auto_refresh_seconds);
         let watch_poll_interval = PollInterval::from_seconds(config.watch_poll_seconds);
         let sidebar_visible = config.sidebar_visible;
         let agents = config.agents.clone();
@@ -701,6 +707,7 @@ impl App {
             show_settings_panel: false,
             theme_preset,
             default_merge_method,
+            auto_refresh_interval,
             watch_poll_interval,
             agents,
             default_agent_id,
@@ -768,6 +775,7 @@ impl App {
             copied_seq: 0,
         };
 
+        notify::init();
         app.sync_active_session_id();
         let task = app.start_resolve_auth();
         (app, task)
@@ -989,14 +997,26 @@ impl App {
             }
         });
 
+        let mut subs = vec![
+            keyboard_sub,
+            Subscription::run(notify::click_stream).map(Message::NotificationClicked),
+        ];
+
         // Poll watched repositories on the configured interval when authenticated and watching repos
         if self.auth.is_some() && !self.watched_repos.is_empty() {
             let interval = Duration::from_secs(self.watch_poll_interval.seconds());
-            let poll_sub = time::every(interval).map(|_| Message::PollWatchedRepos);
-            Subscription::batch([keyboard_sub, poll_sub])
-        } else {
-            keyboard_sub
+            subs.push(time::every(interval).map(|_| Message::PollWatchedRepos));
         }
+
+        // Auto-refresh PR list when enabled
+        if self.auth.is_some()
+            && !self.username_input.trim().is_empty()
+            && let Some(secs) = self.auto_refresh_interval.seconds()
+        {
+            subs.push(time::every(Duration::from_secs(secs)).map(|_| Message::AutoRefreshTick));
+        }
+
+        Subscription::batch(subs)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -1187,6 +1207,35 @@ impl App {
                 self.persist_config();
                 Task::none()
             }
+            Message::AutoRefreshIntervalChanged(interval) => {
+                self.auto_refresh_interval = interval;
+                self.persist_config();
+                Task::none()
+            }
+            Message::CycleAutoRefreshInterval => {
+                self.auto_refresh_interval = self.auto_refresh_interval.next();
+                self.persist_config();
+                Task::none()
+            }
+            Message::AutoRefreshTick => {
+                if self.auth.is_none() || self.username_input.trim().is_empty() {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if !matches!(self.status, LoadStatus::Loading) {
+                    tasks.push(self.start_fetch_prs(false));
+                }
+                if let Some(opened) = &mut self.opened_pr
+                    && !opened.loading
+                    && opened.action_in_flight.is_none()
+                    && opened.pending_confirm.is_none()
+                {
+                    let key = opened.key.clone();
+                    opened.loading = true;
+                    tasks.push(self.start_fetch_pr_detail(key));
+                }
+                Task::batch(tasks)
+            }
             Message::WatchPollIntervalChanged(interval) => {
                 self.watch_poll_interval = interval;
                 self.persist_config();
@@ -1213,6 +1262,7 @@ impl App {
                 self.theme_preset = ThemePreset::default();
                 ui::theme::set_active_theme(self.theme_preset);
                 self.default_merge_method = MergeMethod::default();
+                self.auto_refresh_interval = AutoRefreshInterval::default();
                 self.watch_poll_interval = PollInterval::Sec60;
                 self.scope = PrScope::default();
                 self.state_filter = StateFilter::default();
@@ -2174,25 +2224,47 @@ impl App {
                 self.unseen_watch_prs.clear();
                 Task::none()
             }
-            Message::SendTestNotification => Task::perform(
-                notify::send_notification(
-                    "Wavr — Need Review".to_string(),
-                    format!(
-                        "Watching {} {}",
-                        self.watched_repos.len(),
-                        if self.watched_repos.len() == 1 {
-                            "repository"
-                        } else {
-                            "repositories"
-                        }
+            Message::SendTestNotification => {
+                let sample_pr = self
+                    .visible_watch_prs()
+                    .into_iter()
+                    .next()
+                    .or_else(|| self.all_prs.first())
+                    .cloned();
+                let (subtitle, body, pr_key) = if let Some(pr) = sample_pr {
+                    (
+                        format!("{} #{}", pr.repo.as_str(), pr.number),
+                        format!("{} — click to open in Wavr", pr.title),
+                        Some(pr.key),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Watching {} {}",
+                            self.watched_repos.len(),
+                            if self.watched_repos.len() == 1 {
+                                "repository"
+                            } else {
+                                "repositories"
+                            }
+                        ),
+                        "Click to open Need Review in Wavr.".to_string(),
+                        None,
+                    )
+                };
+                Task::perform(
+                    notify::send_notification(
+                        "Wavr — Need Review".to_string(),
+                        subtitle,
+                        body,
+                        pr_key,
                     ),
-                    "You will receive a Mac notification whenever a new PR opens.".to_string(),
-                ),
-                |result| Message::NotificationFinished {
-                    is_test: true,
-                    result,
-                },
-            ),
+                    |result| Message::NotificationFinished {
+                        is_test: true,
+                        result,
+                    },
+                )
+            }
             Message::NotificationFinished { is_test, result } => {
                 match result {
                     Ok(()) if is_test => {
@@ -2207,6 +2279,33 @@ impl App {
                     Ok(()) => {}
                 }
                 Task::none()
+            }
+            Message::NotificationClicked(action) => {
+                self.show_settings_panel = false;
+                self.show_session_panel = false;
+                self.show_server_panel = false;
+                self.show_auth_panel = false;
+                match action {
+                    NotificationClickAction::OpenPr(key) => {
+                        let in_watch = self.watch_prs.iter().any(|p| p.key == key);
+                        if in_watch {
+                            self.active_section = SidebarSection::NeedReview;
+                        } else {
+                            self.active_section = SidebarSection::Repositories;
+                            if let Some(selected) = &self.selected_repo {
+                                let repo_name = format!("{}/{}", key.owner, key.repo);
+                                if !selected.as_str().eq_ignore_ascii_case(&repo_name) {
+                                    self.selected_repo = None;
+                                }
+                            }
+                        }
+                        self.update(Message::OpenPr(key))
+                    }
+                    NotificationClickAction::OpenNeedReview => {
+                        self.active_section = SidebarSection::NeedReview;
+                        Task::none()
+                    }
+                }
             }
 
             // === Opened PR Detail & Diffs ===
@@ -3576,6 +3675,7 @@ impl App {
         self.config.notify_on_new_pr = self.notify_on_new_pr;
         self.config.watch_exclude_drafts = self.watch_exclude_drafts;
         self.config.watch_poll_seconds = self.watch_poll_interval.seconds();
+        self.config.auto_refresh_seconds = self.auto_refresh_interval.stored_seconds();
         self.config.theme = self.theme_preset;
         self.config.default_merge_method = self.default_merge_method;
         self.config.sidebar_visible = self.sidebar_visible;
